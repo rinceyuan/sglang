@@ -345,6 +345,11 @@ class Envs:
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
+    # Small-M (<= 16 rows) Triton GEMM for compressed-tensors int8 group-128 linear layers on
+    # SM86 instead of Marlin; keeps the checkpoint-layout codes next to Marlin's copy.
+    SGLANG_W8A16_SMALL_M_GEMV = EnvBool(False)
+    # Small-M (<= 16 rows) Triton GEMM for unquantized bf16 linear layers on SM86 (cuBLAS fallback).
+    SGLANG_BF16_SMALL_M_GEMV = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
