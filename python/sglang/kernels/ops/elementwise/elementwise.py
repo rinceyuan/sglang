@@ -231,6 +231,23 @@ def _fused_gate_sigmoid_mul_add_kernel(
         tl.store(output_ptr + row_offset + offsets, result, mask=mask)
 
 
+def fused_gate_sigmoid_config(num_tokens, hidden_dim: int) -> dict:
+    """Launch config of _fused_gate_sigmoid_mul_add_kernel. Shared by every
+    launcher of the kernel so the gate dot product reduces in the same order
+    (GATE_ONLY callers rely on this for bit-identical gates)."""
+    max_warps = 16 if _is_hip else 32
+    config = {
+        "BLOCK_SIZE": triton.next_power_of_2(hidden_dim),
+        "num_warps": max(
+            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), max_warps), 4
+        ),
+    }
+
+    if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
+        config["num_warps"] = min(config["num_warps"], 8)
+    return config
+
+
 def _launch_fused_gate_sigmoid_mul(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -249,17 +266,7 @@ def _launch_fused_gate_sigmoid_mul(
     assert shared_output.shape == (num_tokens, hidden_dim)
     assert output.shape == (num_tokens, hidden_dim)
 
-    max_warps = 16 if _is_hip else 32
-    config = {
-        "BLOCK_SIZE": triton.next_power_of_2(hidden_dim),
-        "num_warps": max(
-            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), max_warps), 4
-        ),
-    }
-
-    if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
-        config["num_warps"] = min(config["num_warps"], 8)
-
+    config = fused_gate_sigmoid_config(num_tokens, hidden_dim)
     use_pdl = is_arch_support_pdl()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
