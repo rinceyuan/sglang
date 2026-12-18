@@ -347,9 +347,9 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
     # Small-M (<= 16 rows) Triton GEMM for compressed-tensors int8 group-128 linear layers on
     # SM86 instead of Marlin; keeps the checkpoint-layout codes next to Marlin's copy.
-    SGLANG_W8A16_SMALL_M_GEMV = EnvBool(False)
+    SGLANG_W8A16_SMALL_M_GEMV = EnvBool(True)
     # Small-M (<= 16 rows) Triton GEMM for unquantized bf16 linear layers on SM86 (cuBLAS fallback).
-    SGLANG_BF16_SMALL_M_GEMV = EnvBool(False)
+    SGLANG_BF16_SMALL_M_GEMV = EnvBool(True)
     # Shared-expert act_and_mul + int8 down_proj as one CUDA GEMV (SiLU-mul prologue, act_and_mul's rounding)
     # for <= 8 rows on SM86; replaces two launches on the shared-expert path.
     SGLANG_W8A16_FUSED_SILU_DOWN = EnvBool(False)
@@ -363,11 +363,11 @@ class Envs:
 
     # INT8 (group-128) copy of a hot-vocab draft lm_head for small-M draft logits on SM86. Only the
     # draft's proposals change; verification keeps the target's bf16 lm_head.
-    SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(False)
+    SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(True)
 
     # Bit-exact one-kernel Triton FP4 compressed-KV fake quant where the native-FP8 fused kernel
     # is unavailable (< SM89); replaces ~20 torch elementwise launches per call.
-    SGLANG_FP4_KV_FUSED_TRITON = EnvBool(False)
+    SGLANG_FP4_KV_FUSED_TRITON = EnvBool(True)
 
     # Rejection-sampling draft proposal q for sampled rows: softmax(logits / (T * sharpen)) truncated by the request's
     # own top_k (capped at 64) and top_p, then renormalized. Any q keeps the verify exact; this one overlaps the target
