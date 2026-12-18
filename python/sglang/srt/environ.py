@@ -360,6 +360,9 @@ class Envs:
     # the shared-expert stream and the gated add is folded into the top-k sum, removing one
     # kernel from the routed-experts critical path. Bit-identical output.
     SGLANG_MOE_FUSED_SHARED_COMBINE = EnvBool(False)
+    # Bit-exact one-kernel Triton FP4 compressed-KV fake quant where the native-FP8 fused kernel
+    # is unavailable (< SM89); replaces ~20 torch elementwise launches per call.
+    SGLANG_FP4_KV_FUSED_TRITON = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.

@@ -328,8 +328,6 @@ def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
     "op, module",
     [
         ("attention.sparse_gqa_prefill_sm120", "sparse_gqa_prefill_sm120"),
-        ("gemm.hc_norm_mix_sm120", "hc_mix_sm120"),
-        ("gemm.hc_mix_sm120", "hc_mix_sm120"),
         ("moe.routed_bf16_sm120", "routed_bf16_sm120"),
     ],
 )
@@ -338,6 +336,18 @@ def test_sm120_jit_registrations(op, module):
     group, name = op.split(".")
     assert spec.target == f"sglang.kernels.ops.{group}.{module}:{name}"
     assert spec.capabilities == frozenset({Cap.cuda(min_sm=(12, 0), max_sm=(12, 0))})
+
+
+@pytest.mark.parametrize("name", ["hc_norm_mix_sm120", "hc_mix_sm120"])
+def test_hc_mix_jit_registrations_cover_sm120_and_sm86(name):
+    spec = K.registry.get_backend(f"gemm.{name}", KernelBackend.JIT)
+    assert spec.target == f"sglang.kernels.ops.gemm.hc_mix_sm120:{name}"
+    assert spec.capabilities == frozenset(
+        {
+            Cap.cuda(min_sm=(12, 0), max_sm=(12, 0)),
+            Cap.cuda(min_sm=(8, 6), max_sm=(8, 6)),
+        }
+    )
 
 
 def test_convrot_int8_specs_match_wrapper_capabilities():
