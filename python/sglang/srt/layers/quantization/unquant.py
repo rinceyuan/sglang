@@ -248,6 +248,7 @@ _b12x_bf16_gemv = None
 # One request's rows while a Qwen model is served on SM120 (0 otherwise): the
 # SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
 _sm120_qwen_request_rows = 0
+_hc_qwen_request_rows = 0
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -506,7 +507,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
-    global _sm120_qwen_request_rows
+    global _sm120_qwen_request_rows, _hc_qwen_request_rows
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -629,6 +630,20 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
         _sm120_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
+
+    # The SM120 hyper-connection mix/boundary kernels also build for SM86 (their PDL
+    # is a no-op there and their 32-byte accesses split in two), so on SM86 they take
+    # one request's rows too; the other SM120 single-request kernels stay SM120-only.
+    _hc_qwen_request_rows = _sm120_qwen_request_rows
+    if (
+        not _hc_qwen_request_rows
+        and backend.is_auto()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (8, 6)
+        and not get_exec().deterministic.enable_deterministic_inference
+        and any(arch.startswith("Qwen") for arch in model_architectures)
+    ):
+        _hc_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
 
     _BF16_GEMM_BACKEND = backend
 
@@ -881,6 +896,11 @@ def _sm12x_bf16_gemv_eligible(
 def sm120_qwen_request_rows() -> int:
     """One request's rows while a Qwen model is served on SM120, else 0."""
     return _sm120_qwen_request_rows
+
+
+def hc_qwen_request_rows() -> int:
+    """One request's rows for the SM120/SM86 hyper-connection kernels, else 0."""
+    return _hc_qwen_request_rows
 
 
 def _sm120_pdl_gemv_eligible(

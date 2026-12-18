@@ -1743,6 +1743,14 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
 
 def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
     if not _fused_kv_fp4_supported(x, head_dim):
+        if _is_cuda and envs.SGLANG_FP4_KV_FUSED_TRITON.get():
+            from sglang.kernels.ops.quantization.fp4_kv_fused_sm86 import (
+                fake_quant_compressed_kv_fused,
+                supported,
+            )
+
+            if supported(x):
+                return fake_quant_compressed_kv_fused(x)
         return fake_quant_compressed_kv(x)
     from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
         rope_tail_fake_quant_fp4,
