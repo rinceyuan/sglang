@@ -144,6 +144,16 @@ def _w8a16_fma_kernel(
         )
 
 
+def quantize_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric int8 group-128 codes (uint8, offset 128) and bf16 scales of a [N, K] weight."""
+    n, k = weight.shape
+    groups = weight.float().view(n, k // GROUP, GROUP)
+    scales = (groups.abs().amax(-1) / 127.0).clamp_min(1e-12).to(torch.bfloat16)
+    q = torch.round(groups / scales.float().unsqueeze(-1)).clamp_(-127, 127)
+    codes = (q.to(torch.int16) + 128).to(torch.uint8).view(n, k).contiguous()
+    return codes, scales.contiguous()
+
+
 def supports(codes: torch.Tensor, scales: torch.Tensor) -> bool:
     n, k = codes.shape
     return (

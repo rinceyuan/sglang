@@ -350,6 +350,9 @@ class Envs:
     SGLANG_W8A16_SMALL_M_GEMV = EnvBool(False)
     # Small-M (<= 16 rows) Triton GEMM for unquantized bf16 linear layers on SM86 (cuBLAS fallback).
     SGLANG_BF16_SMALL_M_GEMV = EnvBool(False)
+    # INT8 (group-128) copy of a hot-vocab draft lm_head for small-M draft logits on SM86. Only the
+    # draft's proposals change; verification keeps the target's bf16 lm_head.
+    SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.

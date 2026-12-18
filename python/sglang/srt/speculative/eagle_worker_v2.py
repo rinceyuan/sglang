@@ -455,6 +455,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            if self.hot_token_id is not None and head is not None:
+                self._maybe_quantize_draft_head(head)
             self._maybe_quantize_draft_lm_head()
 
     def _maybe_quantize_draft_lm_head(self):
@@ -486,6 +488,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
         )
+
+    def _maybe_quantize_draft_head(self, head: torch.Tensor) -> None:
+        """Attach an INT8 group-128 copy of the hot-vocab draft head for SM86 small-M logits.
+
+        Only the draft's proposals see it; verification samples from the target's head.
+        """
+        lm_head = getattr(self.draft_runner.model, "lm_head", None)
+        if not (
+            envs.SGLANG_DRAFT_LM_HEAD_INT8.get()
+            and lm_head is not None
+            and head.is_cuda
+            and torch.cuda.get_device_capability(head.device) == (8, 6)
+            and head.dtype == torch.bfloat16
+            and head.dim() == 2
+            and head.shape[1] % 128 == 0
+        ):
+            return
+        from sglang.kernels.ops.gemm.w8a16_small_m import quantize_weight
+
+        lm_head.draft_w8a16_codes, lm_head.draft_w8a16_scales = quantize_weight(head)
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
