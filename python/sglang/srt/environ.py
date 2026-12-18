@@ -298,6 +298,38 @@ class Envs:
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
+    # Small-M (<= 16 rows) Triton GEMM for compressed-tensors int8 group-128 linear layers on
+    # SM86 instead of Marlin; keeps the checkpoint-layout codes next to Marlin's copy.
+    SGLANG_W8A16_SMALL_M_GEMV = EnvBool(True)
+    # Small-M (<= 16 rows) Triton GEMM for unquantized bf16 linear layers on SM86 (cuBLAS fallback).
+    SGLANG_BF16_SMALL_M_GEMV = EnvBool(True)
+    # Bit-exact one-kernel Triton FP4 compressed-KV fake quant where the native-FP8 fused kernel
+    # is unavailable (< SM89); replaces ~20 torch elementwise launches per call.
+    SGLANG_FP4_KV_FUSED_TRITON = EnvBool(True)
+    # INT8 (group-128) copy of a hot-vocab draft lm_head for small-M draft logits on SM86. Only the
+    # draft's proposals change; verification keeps the target's bf16 lm_head.
+    SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(True)
+    # Shared-expert act_and_mul + int8 down_proj as one CUDA GEMV (SiLU-mul prologue, act_and_mul's rounding)
+    # for <= 8 rows on SM86; replaces two launches on the shared-expert path.
+    SGLANG_W8A16_FUSED_SILU_DOWN = EnvBool(False)
+    # Rejection-sampling draft proposal q for sampled rows: softmax(logits / (T * sharpen)) truncated by the request's
+    # own top_k (capped at 64) and top_p, then renormalized. Any q keeps the verify exact; this one overlaps the target
+    # distribution better (offline T=1 first-draft acceptance 0.73 -> 0.757 vs the untruncated q). 1.0 / False = stock.
+    SGLANG_DRAFT_Q_SHARPEN = EnvFloat(1.0)
+    SGLANG_DRAFT_Q_TRUNC = EnvBool(False)
+    # Sparse truncated q (top-64 packed [.., 128]) + compact exact chain rejection verify.
+    SGLANG_DRAFT_Q_SPARSE = EnvBool(False)
+    # Greedy (vocab-sharded) verify lm_head via an INT8 pre-screen + exact bf16 rescoring of the few candidates
+    # whose rigorous upper bound reaches the row's best lower bound (kernels/ops/gemm/lmhead_prescreen.py).
+    # Only armed when shards imply an all-greedy batch (rejection sampling + SGLANG_DRAFT_Q_SPARSE).
+    SGLANG_VERIFY_LMHEAD_PRESCREEN = EnvBool(False)
+    # Qwen MoE decode (Marlin experts, 2..8 tokens): one CUDA launch for the softmax router
+    # (route_warp) and moe_align instead of two. Bit-identical routing and alignment.
+    SGLANG_MOE_FUSED_ROUTE_ALIGN = EnvBool(False)
+    # Qwen MoE dual-stream decode (Marlin experts): the shared-expert sigmoid gate is computed on
+    # the shared-expert stream and the gated add is folded into the top-k sum, removing one
+    # kernel from the routed-experts critical path. Bit-identical output.
+    SGLANG_MOE_FUSED_SHARED_COMBINE = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
 

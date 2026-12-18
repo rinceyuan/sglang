@@ -290,7 +290,35 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
 
     # Checkpoints are serialized in compressed-tensors format, which is
     # different from the format the kernel may want. Handle repacking here.
+    def _keep_small_m_operands(self, layer: torch.nn.Module) -> None:
+        """Keep the checkpoint-layout int8 codes and scales for the small-M Triton GEMM."""
+        from sglang.srt.environ import envs
+
+        c = self.kernel_config
+        if not (
+            envs.SGLANG_W8A16_SMALL_M_GEMV.get()
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (8, 6)
+            and self.pack_factor == 4
+            and self.symmetric
+            and not self.has_g_idx
+            and c.group_size == 128
+            and not c.zero_points
+        ):
+            return
+        from sglang.kernels.ops.gemm import w8a16_small_m
+
+        packed = layer.weight_packed.data  # [N, K // 4] int32, 4 little-endian codes each
+        if packed.dim() != 2 or not packed.is_contiguous():
+            return
+        codes = packed.view(torch.uint8)
+        scales = layer.weight_scale.data.contiguous()
+        if w8a16_small_m.supports(codes, scales):
+            layer.w8a16_codes = codes
+            layer.w8a16_scales = scales
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self._keep_small_m_operands(layer)
         layer.wna16_repacked = True
         # Default names since marlin requires empty parameters for these,
         # TODO: remove this requirement from marlin (allow optional tensors)
@@ -417,6 +445,20 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
                 getattr(layer, self.w_zp_name or "", None),
                 getattr(layer, self.w_gidx_name or "", None),
             )
+
+        codes = getattr(layer, "w8a16_codes", None)
+        if codes is not None:
+            x2 = x.reshape(-1, x.shape[-1])
+            if (
+                1 <= x2.shape[0] <= 16
+                and x2.dtype == torch.bfloat16
+                and x2.stride(-1) == 1
+            ):
+                from sglang.kernels.ops.gemm.w8a16_small_m import w8a16_small_m_gemm
+
+                out = w8a16_small_m_gemm(x2, codes, layer.w8a16_scales)
+                out = out.reshape(*x.shape[:-1], out.shape[-1])
+                return out if bias is None else out + bias
 
         w_q, w_s, w_zp, w_gidx = _get_weight_params(layer)
 

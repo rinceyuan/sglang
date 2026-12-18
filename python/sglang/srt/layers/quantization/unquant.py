@@ -236,6 +236,7 @@ _b12x_bf16_gemv = None
 # One request's rows while a Qwen model is served on SM120 (0 otherwise): the
 # SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
 _sm120_qwen_request_rows = 0
+_hc_qwen_request_rows = 0
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -494,7 +495,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
-    global _sm120_qwen_request_rows
+    global _sm120_qwen_request_rows, _hc_qwen_request_rows
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -617,6 +618,20 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
         _sm120_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
+
+    # The SM120 hyper-connection mix/boundary kernels also build for SM86 (their PDL
+    # is a no-op there and their 32-byte accesses split in two), so on SM86 they take
+    # one request's rows too; the other SM120 single-request kernels stay SM120-only.
+    _hc_qwen_request_rows = _sm120_qwen_request_rows
+    if (
+        not _hc_qwen_request_rows
+        and backend.is_auto()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (8, 6)
+        and not get_exec().deterministic.enable_deterministic_inference
+        and any(arch.startswith("Qwen") for arch in model_architectures)
+    ):
+        _hc_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
 
     _BF16_GEMM_BACKEND = backend
 
@@ -866,9 +881,36 @@ def _sm12x_bf16_gemv_eligible(
     )
 
 
+_bf16_small_m_enabled: Optional[bool] = None
+
+
+def _bf16_small_m_ok(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
+    """SM86 decode/verify-sized bf16 linear for the Triton small-M GEMM."""
+    global _bf16_small_m_enabled
+    if _bf16_small_m_enabled is None:
+        from sglang.srt.environ import envs
+
+        _bf16_small_m_enabled = bool(
+            envs.SGLANG_BF16_SMALL_M_GEMV.get()
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (8, 6)
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+    if not _bf16_small_m_enabled or (bias is not None and bias.dtype != torch.bfloat16):
+        return False
+    from sglang.kernels.ops.gemm import bf16_small_m
+
+    return bf16_small_m.applies(x, weight)
+
+
 def sm120_qwen_request_rows() -> int:
     """One request's rows while a Qwen model is served on SM120, else 0."""
     return _sm120_qwen_request_rows
+
+
+def hc_qwen_request_rows() -> int:
+    """One request's rows for the SM120/SM86 hyper-connection kernels, else 0."""
+    return _hc_qwen_request_rows
 
 
 def _sm120_pdl_gemv_eligible(
@@ -1219,6 +1261,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return sm120_pdl_gemv(x, layer.weight)
         if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):
             return _sm12x_bf16_gemv(x, layer.weight, bias)
+        if _bf16_small_m_ok(x, layer.weight, bias):
+            from sglang.kernels.ops.gemm.bf16_small_m import gemm as _small_m_gemm
+
+            output = _small_m_gemm(x, layer.weight)
+            return output if bias is None else output.add_(bias)
         if bias is not None:
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.
@@ -1238,6 +1285,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         returning ``addend`` itself; the other routes add separately,
         leaving it untouched. Callers must treat it as consumed either way.
         """
+        if _bf16_small_m_ok(x, layer.weight, bias):
+            return self.apply(layer, x, bias).add_(addend)
         if _can_accumulate_into_addend(
             weight=layer.weight, x=x, addend=addend, bias=bias
         ):
@@ -1315,6 +1364,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
             output, x, layer.weight, torch.bfloat16
         ):
             _sm12x_bf16_gemv(x, layer.weight, out=output)
+        elif _bf16_small_m_ok(x, layer.weight) and output.is_contiguous() and output.dtype == torch.bfloat16:
+            from sglang.kernels.ops.gemm.bf16_small_m import gemm as _small_m_gemm
+
+            _small_m_gemm(x, layer.weight, out=output)
         else:
             torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
