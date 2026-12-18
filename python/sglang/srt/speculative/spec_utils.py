@@ -243,15 +243,153 @@ def use_fused_draft_sample(vocab_size: int) -> bool:
     )
 
 
+_DRAFT_Q_KMAX = 64
+
+
+def _truncate_draft_q(
+    probs: torch.Tensor, top_ks: torch.Tensor, top_ps: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Restrict q to its top min(top_k, 64) entries and the request's top_p nucleus, renormalized (graph-safe)."""
+    kmax = min(_DRAFT_Q_KMAX, probs.shape[-1])
+    v, i = probs.topk(kmax, dim=-1)
+    k = top_ks.view(-1, 1).clamp(1, kmax)
+    keep = torch.arange(kmax, device=probs.device).view(1, -1) < k
+    v = torch.where(keep, v, torch.zeros_like(v))
+    if top_ps is not None:
+        vn = v / v.sum(-1, keepdim=True).clamp_min(1e-20)
+        keep = (vn.cumsum(-1) - vn) < top_ps.view(-1, 1).to(vn.dtype)
+        v = torch.where(keep, v, torch.zeros_like(v))
+    v = v / v.sum(-1, keepdim=True).clamp_min(1e-20)
+    return torch.zeros_like(probs).scatter_(1, i, v)
+
+
+def _sample_sparse_draft_q(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: Optional[torch.Tensor],
+    top_ps: Optional[torch.Tensor],
+    *,
+    sampling_seeds: Optional[torch.Tensor],
+    positions: Optional[torch.Tensor],
+    draft_step: int,
+):
+    """Same q as the dense SGLANG_DRAFT_Q_TRUNC path (softmax of the top-64 logits / (T * SGLANG_DRAFT_Q_SHARPEN), then the
+    request's top_k / top_p), but kept sparse: returns (packed [rows, 128] = 64 probs | 64 draft-vocab ids as
+    fp32, q(X), X). Ids < 2^24 are exact in fp32."""
+    kmax = min(_DRAFT_Q_KMAX, logits.shape[-1])
+    if logits.is_cuda:
+        from flashinfer import top_k as _flashinfer_top_k
+
+        v, i = _flashinfer_top_k(
+            logits.contiguous(), kmax, sorted=True, deterministic=False
+        )
+        i = i.long()
+    else:
+        v, i = logits.topk(kmax, dim=-1)
+    probs = torch.softmax(
+        v.float()
+        / (temperatures.view(-1, 1).float() * envs.SGLANG_DRAFT_Q_SHARPEN.get()),
+        dim=-1,
+    )
+    if top_ks is not None:
+        keep = torch.arange(kmax, device=logits.device).view(1, -1) < top_ks.view(
+            -1, 1
+        ).clamp(1, kmax)
+        probs = torch.where(keep, probs, torch.zeros_like(probs))
+    if top_ps is not None:
+        pn = probs / probs.sum(-1, keepdim=True).clamp_min(1e-20)
+        keep = (pn.cumsum(-1) - pn) < top_ps.view(-1, 1).to(pn.dtype)
+        probs = torch.where(keep, probs, torch.zeros_like(probs))
+    probs = probs / probs.sum(-1, keepdim=True).clamp_min(1e-20)
+    topk_p, off = fast_sample(
+        probs,
+        num_samples=1,
+        sampling_seeds=sampling_seeds,
+        positions=positions,
+        draft_step=draft_step,
+    )
+    if top_ks is not None:
+        off = torch.where((top_ks <= 1).view(-1, 1), torch.zeros_like(off), off)
+    topk_p = probs.gather(1, off)
+    return torch.cat([probs, i.float()], dim=-1), topk_p, i.gather(1, off)
+
+
+_SPARSE_Q_GRAPHS: dict = {}
+_SPARSE_Q_GRAPH_POOL = None
+
+
+def _sample_sparse_draft_q_graphed(
+    logits, temperatures, top_ks, top_ps, *, sampling_seeds, positions, draft_step
+):
+    """_sample_sparse_draft_q replayed from a per-shape CUDA graph when called eagerly (the draft extend):
+    ~25 small launches become one replay plus three output clones."""
+    global _SPARSE_Q_GRAPH_POOL
+    direct = lambda lg, t, k, p, s, pos: _sample_sparse_draft_q(  # noqa: E731
+        lg, t, k, p, sampling_seeds=s, positions=pos, draft_step=draft_step
+    )
+    args = (logits, temperatures, top_ks, top_ps, sampling_seeds, positions)
+    if not logits.is_cuda or torch.cuda.is_current_stream_capturing():
+        return direct(*args)
+    key = (draft_step, logits.device) + tuple(
+        None if a is None else (tuple(a.shape), a.dtype, tuple(a.stride()))
+        for a in args
+    )
+    st = _SPARSE_Q_GRAPHS.get(key)
+    if st is None:
+        if len(_SPARSE_Q_GRAPHS) >= 64:
+            return direct(*args)
+        st = _SPARSE_Q_GRAPHS[key] = {"warm": 0, "graph": None}
+    if st["graph"] is None:
+        if st["warm"] < 2:
+            st["warm"] += 1
+            return direct(*args)
+        if _SPARSE_Q_GRAPH_POOL is None:
+            _SPARSE_Q_GRAPH_POOL = torch.cuda.graph_pool_handle()
+        ins = tuple(None if a is None else a.clone() for a in args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, pool=_SPARSE_Q_GRAPH_POOL, capture_error_mode="thread_local"
+        ):
+            outs = direct(*ins)
+        st.update(graph=graph, ins=ins, outs=outs)
+    for dst, src in zip(st["ins"], args):
+        if dst is not None:
+            dst.copy_(src, non_blocking=True)
+    st["graph"].replay()
+    return tuple(o.clone() for o in st["outs"])
+
+
+def sparse_draft_q_to_target(
+    packed: torch.Tensor, hot_token_id: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Map the packed sparse q's draft-vocab ids to target ids (still packed)."""
+    if hot_token_id is None:
+        return packed
+    k = packed.shape[-1] // 2
+    ids = hot_token_id[packed[..., k:].long()]
+    return torch.cat([packed[..., :k], ids.float()], dim=-1)
+
+
+def sparse_draft_q_to_dense(packed: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    """Densify a packed (target-id) sparse q for the stock verify fallback."""
+    k = packed.shape[-1] // 2
+    out = torch.zeros(
+        (*packed.shape[:-1], vocab_size), dtype=torch.float32, device=packed.device
+    )
+    return out.scatter_add_(-1, packed[..., k:].long(), packed[..., :k].float())
+
+
 def sample_draft_proposal(
     next_token_logits: torch.Tensor,
     temperatures: torch.Tensor,
     top_ks: Optional[torch.Tensor] = None,
     *,
+    top_ps: Optional[torch.Tensor] = None,
     sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
     fused: bool = False,
+    all_greedy: bool = False,
 ):
     """Leviathan draft proposal: q = softmax(logits / T), X ~ q.
 
@@ -273,10 +411,35 @@ def sample_draft_proposal(
     (p - q)+ it resamples from is p itself. Both arms commit the target argmax,
     which is what greedy means. Drop that renorm and this stops holding.
     """
-    if fused:
+    sharpen = envs.SGLANG_DRAFT_Q_SHARPEN.get()
+    if envs.SGLANG_DRAFT_Q_SPARSE.get() and next_token_logits.size(0):
+        if all_greedy:
+            # Every row has top_k == 1, so the truncated q is one-hot at the argmax.
+            x = next_token_logits.argmax(dim=-1, keepdim=True)
+            packed = torch.zeros(
+                (x.shape[0], 2 * _DRAFT_Q_KMAX), dtype=torch.float32, device=x.device
+            )
+            packed[:, :1].fill_(1.0)
+            packed[:, _DRAFT_Q_KMAX : _DRAFT_Q_KMAX + 1].copy_(x)
+            return packed, torch.ones_like(x, dtype=torch.float32), x
+        return _sample_sparse_draft_q_graphed(
+            next_token_logits,
+            temperatures,
+            top_ks,
+            top_ps,
+            sampling_seeds=sampling_seeds,
+            positions=positions,
+            draft_step=draft_step,
+        )
+    trunc = envs.SGLANG_DRAFT_Q_TRUNC.get() and top_ks is not None
+    if fused and sharpen == 1.0 and not trunc:
         # One fused kernel; callers pass the `use_fused_draft_sample` decision.
         return sampling_softmax_sample(next_token_logits, temperatures, top_ks=top_ks)
+    if sharpen != 1.0:
+        temperatures = temperatures * sharpen
     probs = sampling_softmax(next_token_logits, temperatures=temperatures)
+    if trunc:
+        probs = _truncate_draft_q(probs, top_ks, top_ps)
     topk_p, topk_index = fast_sample(
         probs,
         num_samples=1,

@@ -649,6 +649,79 @@ def _verify_coins(
     return coins, coins_for_final_sampling
 
 
+_SPARSE_REJ_TOP_K: Optional[int] = None
+
+
+def set_sparse_rej_max_top_k(batch: ScheduleBatch) -> None:
+    """Called by the worker's verify with the host batch: compact support width for the
+    SGLANG_DRAFT_Q_SPARSE verify, or None for the dense fallback."""
+    global _SPARSE_REJ_TOP_K
+    _SPARSE_REJ_TOP_K = None
+    if batch.forward_mode.is_idle() or not batch.reqs:
+        return
+    from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
+
+    top_ks = [req.sampling_params.top_k for req in batch.reqs]
+    if all(1 <= k <= _SPARSE_TOP_K_LIMIT for k in top_ks):
+        _SPARSE_REJ_TOP_K = max(top_ks)
+
+
+@torch.compile(dynamic=True)
+def _sparse_chain_rejection(
+    candidates: torch.Tensor,  # [B, F]
+    target_ids: torch.Tensor,  # [B, F, K]
+    target_probs: torch.Tensor,  # [B, F, K]
+    draft_ids: torch.Tensor,  # [B, F - 1, Kq]
+    draft_probs: torch.Tensor,  # [B, F - 1, Kq]
+    accept_uniforms: torch.Tensor,  # [B, F]
+    final_uniforms: torch.Tensor,  # [B]
+) -> torch.Tensor:
+    """Exact p/q chain rejection on compact supports. Returns target_predict [B, F]: the accepted drafts, then
+    the residual (or bonus) sample at the first rejected slot, so the greedy chain check commits exactly this
+    result. A rejected draft x has p(x) < q(x), so (p - q)+ excludes x; it is also masked explicitly so the
+    sample can never equal x (which would make the chain check over-accept)."""
+    bsz, width = candidates.shape
+    nprop = width - 1
+    proposal = candidates[:, 1:]
+    zero = torch.zeros((), dtype=torch.float32, device=candidates.device)
+    p_x = torch.where(
+        target_ids[:, :nprop].eq(proposal.unsqueeze(-1)), target_probs[:, :nprop], zero
+    ).sum(-1)
+    q_x = torch.where(draft_ids.eq(proposal.unsqueeze(-1)), draft_probs, zero).sum(-1)
+    ratio = torch.where(q_x > 0, p_x / q_x, torch.zeros_like(p_x)).clamp(max=1.0)
+    n_acc = (
+        (accept_uniforms[:, :nprop] < ratio)
+        .to(torch.int32)
+        .cumprod(dim=1)
+        .sum(dim=1)
+        .to(torch.long)
+    )
+
+    rows = torch.arange(bsz, device=candidates.device)
+    f_ids = target_ids[rows, n_acc]
+    f_p = target_probs[rows, n_acc]
+    rejected = n_acc < nprop
+    d_row = n_acc.clamp(max=nprop - 1)
+    q_on = torch.where(
+        f_ids.unsqueeze(2).eq(draft_ids[rows, d_row].unsqueeze(1)),
+        draft_probs[rows, d_row].unsqueeze(1),
+        zero,
+    ).sum(2)
+    x = proposal[rows, d_row]
+    not_x = f_ids.ne(x.unsqueeze(1))
+    resid = torch.where(not_x, (f_p - q_on).clamp_min(0.0), zero)
+    resid_sum = resid.sum(1, keepdim=True)
+    fallback = torch.where(not_x, f_p, zero)
+    resid = torch.where(resid_sum > 0, resid, fallback)
+    final = torch.where(rejected[:, None], resid, f_p)
+    cdf = final.cumsum(-1)
+    thr = final_uniforms.view(-1, 1) * final.sum(-1, keepdim=True)
+    off = (cdf <= thr).sum(-1).clamp(max=final.shape[-1] - 1)
+    bonus = f_ids.gather(1, off.unsqueeze(1)).to(candidates.dtype)
+    out = torch.cat([proposal, proposal[:, :1]], dim=1)
+    return out.scatter(1, n_acc.unsqueeze(1), bonus)
+
+
 def _verify_uses_greedy(
     *,
     is_all_greedy: bool,
@@ -795,7 +868,7 @@ def _sharded_sampling_applies(
             return_logprob=return_logprob,
             has_local_keys=has_local_keys,
         )
-        and spec_allows_vocab_shards(get_spec())
+        and spec_allows_vocab_shards(get_spec(), facts)
     )
 
 
@@ -938,7 +1011,24 @@ def _tree_accept(
         simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
         watermark=watermark,
     )
-    fused_verify = chain and (greedy or sparse or vocab_shard is not None)
+    sparse_q = (
+        use_rejection_sampling
+        and envs.SGLANG_DRAFT_Q_SPARSE.get()
+        and verify_input.draft_probs is not None
+    )
+    sparse_rej_top_k = (
+        _SPARSE_REJ_TOP_K
+        if sparse_q
+        and chain
+        and not greedy
+        and vocab_shard is None
+        and _is_cuda
+        and not get_spec().speculative_use_block_verification
+        and not sampling_info.facts.need_min_p
+        else None
+    )
+    sparse_rej = sparse_rej_top_k is not None
+    fused_verify = chain and (greedy or sparse or vocab_shard is not None or sparse_rej)
     predict, accept_index, num_correct_drafts, verify_out = _verify_outputs(
         rows=math.prod(predict_shape),
         bs=bs,
@@ -1076,7 +1166,67 @@ def _tree_accept(
                 tp_group.broadcast(predict, src=0)
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
+    elif sparse_rej:
+        from sglang.srt.speculative.uno_utils import _build_sparse_target_support
+
+        support_ids, support_probs = _build_sparse_target_support(
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            batch_size=bs,
+            forward_width=verify_input.draft_token_num,
+            max_top_k=sparse_rej_top_k,
+        )
+        coins, coins_for_final_sampling = _verify_coins(
+            sampling_info=sampling_info,
+            seq_lens=batch.seq_lens,
+            draft_token_num=verify_input.draft_token_num,
+            candidates=candidates,
+            device=device,
+        )
+        kq = verify_input.draft_probs.shape[-1] // 2
+        cand = candidates.reshape(bs, verify_input.draft_token_num)
+        target_predict = _sparse_chain_rejection(
+            cand,
+            support_ids.to(cand.dtype),
+            support_probs.float(),
+            verify_input.draft_probs[..., kq:].to(cand.dtype),
+            verify_input.draft_probs[..., :kq].float(),
+            coins.reshape(bs, -1).float(),
+            coins_for_final_sampling.reshape(bs).float(),
+        )
+        _chain_accept(
+            predict=predict,
+            accept_index=accept_index,
+            num_correct_drafts=num_correct_drafts,
+            candidates=candidates,
+            verify_input=verify_input,
+            target_predict=target_predict,
+            bonus_target=None,
+            simulated_acc_len=None,
+            real_draft_tokens=False,
+            finish=False,
+        )
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_parallel().tp_group
+        )
+        if tp_group.world_size > 1:
+            if verify_out is not None:
+                tp_group.broadcast(verify_out, src=0)
+            else:
+                tp_group.broadcast(predict, src=0)
+                tp_group.broadcast(accept_index, src=0)
+                tp_group.broadcast(num_correct_drafts, src=0)
     else:
+        rejection_q = verify_input.draft_probs
+        if sparse_q and rejection_q.shape[-1] != next_token_logits.shape[-1]:
+            from sglang.srt.speculative.spec_utils import sparse_draft_q_to_dense
+
+            # verify_input may be a frozen provider view; densify into a local.
+            rejection_q = sparse_draft_q_to_dense(
+                rejection_q, next_token_logits.shape[-1]
+            )
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
@@ -1113,9 +1263,7 @@ def _tree_accept(
                 multi_cta_verify_sampling.tree_speculative_sampling_target_only
             )
         draft_probs = (
-            verify_input.draft_probs
-            if use_rejection_sampling
-            else torch.zeros_like(target_probs)
+            rejection_q if use_rejection_sampling else torch.zeros_like(target_probs)
         )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.

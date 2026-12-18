@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -27,10 +28,18 @@ logger = logging.getLogger(__name__)
 VocabShard = VocabShardView
 
 
-def spec_allows_vocab_shards(spec) -> bool:
-    """Whether the server's verify rule can accept or reject on shard keys."""
+def spec_allows_vocab_shards(spec, facts: Optional[SamplingFacts] = None) -> bool:
+    """Whether the server's verify rule can accept or reject on shard keys. Under
+    SGLANG_DRAFT_Q_SPARSE an all-greedy batch verifies by argmax and never reads q."""
     return (
-        not spec.speculative_use_rejection_sampling
+        (
+            not spec.speculative_use_rejection_sampling
+            or (
+                facts is not None
+                and bool(facts.all_greedy)
+                and envs.SGLANG_DRAFT_Q_SPARSE.get()
+            )
+        )
         and spec.speculative_accept_threshold_single == 1.0
         and spec.speculative_accept_threshold_acc == 1.0
     )

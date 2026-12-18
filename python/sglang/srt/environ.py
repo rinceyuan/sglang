@@ -345,6 +345,17 @@ class Envs:
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
+    # Rejection-sampling draft proposal q for sampled rows: softmax(logits / (T * sharpen)) truncated by the request's
+    # own top_k (capped at 64) and top_p, then renormalized. Any q keeps the verify exact; this one overlaps the target
+    # distribution better (offline T=1 first-draft acceptance 0.73 -> 0.757 vs the untruncated q). 1.0 / False = stock.
+    SGLANG_DRAFT_Q_SHARPEN = EnvFloat(1.0)
+    SGLANG_DRAFT_Q_TRUNC = EnvBool(False)
+    # Sparse truncated q (top-64 packed [.., 128]) + compact exact chain rejection verify.
+    SGLANG_DRAFT_Q_SPARSE = EnvBool(False)
+    # Greedy (vocab-sharded) verify lm_head via an INT8 pre-screen + exact bf16 rescoring of the few candidates
+    # whose rigorous upper bound reaches the row's best lower bound (kernels/ops/gemm/lmhead_prescreen.py).
+    # Only armed when shards imply an all-greedy batch (rejection sampling + SGLANG_DRAFT_Q_SPARSE).
+    SGLANG_VERIFY_LMHEAD_PRESCREEN = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.

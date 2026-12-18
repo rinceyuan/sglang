@@ -110,6 +110,7 @@ from sglang.srt.speculative.eagle_worker_common import (
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
+    _DRAFT_Q_KMAX,
     draft_pp_context,
     draft_tp_context,
     get_plan_stream,
@@ -119,6 +120,7 @@ from sglang.srt.speculative.spec_utils import (
     scatter_draft_probs_to_target_vocab,
     select_top_k_tokens,
     simulated_acc_len_generator,
+    sparse_draft_q_to_target,
     spec_stage_span,
     use_fused_draft_sample,
 )
@@ -347,6 +349,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     @property
     def draft_probs_vocab_size(self) -> int:
         """Vocabulary width of draft probabilities before verification."""
+        if envs.SGLANG_DRAFT_Q_SPARSE.get():
+            return 2 * _DRAFT_Q_KMAX
         if self.hot_token_id is not None:
             return self.hot_token_id.shape[0]
         return self.draft_runner.model_config.vocab_size
@@ -1017,6 +1021,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
                         forward_batch.sampling_info.top_ks,
+                        top_ps=forward_batch.sampling_info.top_ps,
                         sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
@@ -1098,6 +1103,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if draft_probs_list is None:
             return None
         draft_probs = torch.stack(draft_probs_list, dim=1)
+        if envs.SGLANG_DRAFT_Q_SPARSE.get():
+            return sparse_draft_q_to_target(
+                draft_probs,
+                self.hot_token_id if self.draft_probs_need_vocab_scatter else None,
+            )
         if not self.draft_probs_need_vocab_scatter:
             return draft_probs
         draft_probs = scatter_draft_probs_to_target_vocab(
@@ -1374,10 +1384,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
                 # Greedy argmax is free in the fused kernel; the stock chain would add a full-vocab one.
-                batch.sampling_info.top_ks if self.use_fused_draft_sample else None,
+                batch.sampling_info.top_ks
+                if (
+                    self.use_fused_draft_sample
+                    or envs.SGLANG_DRAFT_Q_TRUNC.get()
+                    or envs.SGLANG_DRAFT_Q_SPARSE.get()
+                )
+                else None,
+                top_ps=batch.sampling_info.top_ps,
                 sampling_seeds=batch.sampling_info.sampling_seeds,
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
+                all_greedy=bool(batch.sampling_info.facts.all_greedy),
             )
         else:
             probs = renorm_draft_probs(
@@ -1564,9 +1582,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
                     batch.sampling_info.top_ks,
+                    top_ps=batch.sampling_info.top_ps,
                     sampling_seeds=batch.sampling_info.sampling_seeds,
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
+                    all_greedy=bool(batch.sampling_info.facts.all_greedy),
                 )
             if self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
@@ -2365,6 +2385,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
+        if envs.SGLANG_DRAFT_Q_SPARSE.get():
+            from sglang.srt.speculative.eagle_utils import set_sparse_rej_max_top_k
+
+            set_sparse_rej_max_top_k(batch)
         return run_eagle_verify(
             batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,

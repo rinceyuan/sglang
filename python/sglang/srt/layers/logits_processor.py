@@ -802,7 +802,7 @@ class LogitsProcessor(nn.Module):
             # request seeds stay on stock seeded sampling
             has_local_keys=self._sharded_verify_temperature_keys
             and not info.facts.seeded,
-        ) and spec_allows_vocab_shards(get_spec())
+        ) and spec_allows_vocab_shards(get_spec(), info.facts)
 
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         if not self.sharded_verify:
@@ -1071,6 +1071,19 @@ class LogitsProcessor(nn.Module):
         out = self._borrow_logits_buffer_storage(
             hidden_states, lm_head, logits_metadata.next_token_logits_buffer
         )
+        codes = getattr(lm_head, "verify_prescreen_codes", None)
+        if codes is not None and self.logit_scale is None:
+            from sglang.kernels.ops.gemm import lmhead_prescreen
+
+            if lmhead_prescreen.supports(hidden_states, lm_head.weight):
+                # Shards imply an all-greedy batch here: exact argmax, -inf off the candidates.
+                return lmhead_prescreen.greedy_lm_head(
+                    hidden_states,
+                    lm_head.weight,
+                    codes,
+                    lm_head.verify_prescreen_scales,
+                    out=out,
+                )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
         return apply_logit_scale(logits, self.logit_scale)
 

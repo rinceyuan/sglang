@@ -140,6 +140,10 @@ class SamplingParamsTable:
         """[n] int32, capturable."""
         return self.values[self.TOP_K][slots]
 
+    def top_ps(self, slots: torch.Tensor) -> torch.Tensor:
+        """[n] fp32, capturable."""
+        return self.values[self.TOP_P].view(torch.float32)[slots]
+
     def seeds(self, slots: torch.Tensor) -> torch.Tensor:
         """[n] int64, capturable."""
         return _join_seed_halves(
