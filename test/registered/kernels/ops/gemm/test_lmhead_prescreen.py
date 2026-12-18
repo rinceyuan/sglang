@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exact greedy lm_head via the INT8 pre-screen: the quantization bound the screen relies
+on, exact rescoring of every candidate, and the full-recompute fallback on overflow."""
+
+import sys
+
+import pytest
+import torch
+
+from sglang.kernels.ops.gemm.lmhead_prescreen import (
+    CAP,
+    GROUP,
+    greedy_lm_head,
+    quantize,
+    supports,
+)
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _head(n, k, gen):
+    w = torch.randn((n, k), device="cuda", generator=gen) * 0.02
+    w[:, :GROUP] *= 10  # uneven group magnitudes
+    return w.bfloat16()
+
+
+@torch.inference_mode()
+def test_quantize_error_is_at_most_half_a_step():
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    w = _head(4096, 1024, gen)
+    w[1, :GROUP] = 0
+    codes, scales = quantize(w)
+    assert codes.dtype == torch.uint8 and scales.dtype == torch.bfloat16
+    assert codes.min() >= 1 and codes.max() <= 255
+    s = scales.float().repeat_interleave(GROUP, dim=1)
+    deq = (codes.int() - 128).float() * s
+    assert ((w.float() - deq).abs() <= 0.5 * s).all()
+
+
+@pytest.mark.parametrize("n", [1000, 8192])
+@pytest.mark.parametrize("m", [1, 3, 8, 16])
+@torch.inference_mode()
+def test_candidates_are_rescored_exactly_and_hold_the_argmax(m, n):
+    gen = torch.Generator(device="cuda").manual_seed(m * n)
+    k = 2048
+    w = _head(n, k, gen)
+    x = torch.randn((m, k), device="cuda", generator=gen).bfloat16()
+    codes, scales = quantize(w)
+    assert supports(x, w)
+
+    out = greedy_lm_head(x, w, codes, scales)
+    ref = x.double() @ w.double().T
+
+    cand = torch.isfinite(out.float())
+    assert out.dtype == torch.bfloat16 and out.shape == (m, n)
+    assert (cand.sum(-1) >= 1).all() and (cand.sum(-1) <= CAP).all()
+    assert (out.float()[~cand] == float("-inf")).all()
+    # Candidates hold the bf16 rounding of their exact logit (fp32 sum order aside).
+    torch.testing.assert_close(
+        out.float()[cand], ref.float()[cand], atol=1e-3, rtol=8e-3
+    )
+    # Every token at the reference maximum survives the screen ...
+    best = ref.argmax(-1, keepdim=True)
+    assert cand.gather(1, best).all()
+    # ... so the greedy pick is the reference argmax up to bf16 output rounding.
+    pick = out.float().argmax(-1, keepdim=True)
+    gap = ref.gather(1, best) - ref.gather(1, pick)
+    assert (gap <= ref.abs().amax(-1, keepdim=True) * 2.0**-7).all()
+
+
+@torch.inference_mode()
+def test_writes_into_a_strided_out_buffer():
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    w = _head(2048, 1024, gen)
+    x = torch.randn((4, 1024), device="cuda", generator=gen).bfloat16()
+    codes, scales = quantize(w)
+    buf = torch.zeros((4, 3000), dtype=torch.bfloat16, device="cuda")
+    out = greedy_lm_head(x, w, codes, scales, out=buf[:, :2048])
+    assert out.data_ptr() == buf.data_ptr()
+    assert torch.equal(buf[:, :2048], greedy_lm_head(x, w, codes, scales))
+    assert (buf[:, 2048:] == 0).all()
+
+
+@torch.inference_mode()
+def test_more_than_cap_candidates_falls_back_to_the_full_head():
+    # Identical rows tie everywhere: every token is a candidate.
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    n, k = 4 * CAP, 1024
+    w = _head(1, k, gen).expand(n, k).contiguous()
+    w[: n // 2] += _head(n // 2, k, gen) * 1e-3
+    x = torch.randn((2, k), device="cuda", generator=gen).bfloat16()
+    codes, scales = quantize(w)
+
+    out = greedy_lm_head(x, w, codes, scales)
+    assert torch.isfinite(out.float()).all()
+    torch.testing.assert_close(
+        out.float(), (x.float() @ w.float().T), atol=2e-2, rtol=8e-3
+    )
+
+
+def test_supports():
+    w = torch.empty((512, 256), dtype=torch.bfloat16, device="cuda")
+    x = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda")
+    assert supports(x, w)
+    assert not supports(torch.empty((17, 256), dtype=torch.bfloat16, device="cuda"), w)
+    assert not supports(x.half(), w.half())
+    assert not supports(x[:, :192], w[:, :192])  # K % 128 != 0
+    assert not supports(x.cpu(), w.cpu())
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

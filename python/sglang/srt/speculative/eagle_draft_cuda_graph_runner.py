@@ -255,6 +255,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             # T=1 one by temperature alone, because SamplingParams rewrites
             # temperature 0 to temperature=1.0 with top_k=1.
             self.top_ks = torch.full((self.max_bs,), TOP_K_ALL, dtype=torch.int32)
+            # Real per-request top_p for the truncated draft proposal (SGLANG_DRAFT_Q_TRUNC).
+            self.top_ps = torch.ones((self.max_bs,), dtype=torch.float)
 
             if self.require_gathered_buffer:
                 if self.require_mlp_tp_gather:
@@ -445,6 +447,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         num_seqs = slots.shape[0]
         self.temperatures[:num_seqs, 0].copy_(table.temperatures(slots))
         self.top_ks[:num_seqs].copy_(table.top_ks(slots))
+        self.top_ps[:num_seqs].copy_(table.top_ps(slots))
         if self.buffers.sampling_seeds is not None:
             self.buffers.sampling_seeds[:num_seqs].copy_(table.seeds(slots))
 
@@ -525,7 +528,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         sampling_info = SamplingBatchInfo(
             temperatures=self.temperatures[:num_seqs],
-            top_ps=torch.ones((num_seqs,), dtype=torch.float),
+            top_ps=self.top_ps[:num_seqs],
             top_ks=self.top_ks[:num_seqs],
             min_ps=torch.zeros((num_seqs,), dtype=torch.float),
             vocab_size=self.model_runner.model_config.vocab_size,

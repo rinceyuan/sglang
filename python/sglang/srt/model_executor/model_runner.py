@@ -925,6 +925,38 @@ class ModelRunner:
             ),
         )
         allocate_mega_moe_buffers(self.model)
+        self.maybe_attach_verify_lmhead_prescreen()
+
+    def maybe_attach_verify_lmhead_prescreen(self):
+        """SGLANG_VERIFY_LMHEAD_PRESCREEN: INT8 copy of the target lm_head for the greedy sharded verify."""
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_spec
+
+        if self.is_draft_worker or not envs.SGLANG_VERIFY_LMHEAD_PRESCREEN.get():
+            return
+        spec = get_spec()
+        lm_head = getattr(self.model, "lm_head", None)
+        weight = getattr(lm_head, "weight", None)
+        if not (
+            spec.speculative_algorithm is not None
+            and spec.speculative_use_rejection_sampling
+            and envs.SGLANG_DRAFT_Q_SPARSE.get()
+            and isinstance(weight, torch.Tensor)
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.dim() == 2
+            and weight.shape[1] % 128 == 0
+        ):
+            logger.info(
+                "verify lm_head pre-screen not armed (needs rejection sampling + sparse q, bf16 head)"
+            )
+            return
+        from sglang.kernels.ops.gemm.lmhead_prescreen import quantize
+
+        lm_head.verify_prescreen_codes, lm_head.verify_prescreen_scales = quantize(
+            weight.data
+        )
+        logger.info(f"verify lm_head pre-screen armed: INT8 copy {tuple(weight.shape)}")
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
