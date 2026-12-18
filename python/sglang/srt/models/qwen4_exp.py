@@ -1703,6 +1703,14 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
 
 def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
     if not _fused_kv_fp4_supported(x, head_dim):
+        if _is_cuda and envs.SGLANG_FP4_KV_FUSED_TRITON.get():
+            from sglang.kernels.ops.quantization.fp4_kv_fused_sm86 import (
+                fake_quant_compressed_kv_fused,
+                supported,
+            )
+
+            if supported(x):
+                return fake_quant_compressed_kv_fused(x)
         return fake_quant_compressed_kv(x)
     from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
         rope_tail_fake_quant_fp4,
@@ -2566,6 +2574,44 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         return model_output
 
 
+# MTP self-distillation data capture (off unless SGLANG_DUMP_TARGET_HC=<dir>): TP rank 0 writes the
+# target's final HC streams + input ids of each plain-prefill (EXTEND) request chunk to <dir>/NNNNNNNN.pt
+# while <dir>/ENABLE exists.
+_HC_DUMP_DIR = os.environ.get("SGLANG_DUMP_TARGET_HC", "")
+_hc_dump_count = 0
+
+
+def _dump_target_hc(input_ids, hc_hidden_states, forward_batch) -> None:
+    global _hc_dump_count
+    from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
+
+    if forward_batch.forward_mode != ForwardMode.EXTEND:
+        return
+    if not os.path.exists(os.path.join(_HC_DUMP_DIR, "ENABLE")):
+        return
+    if get_tensor_model_parallel_rank() != 0:
+        return
+    seq_lens = forward_batch.extend_seq_lens_cpu
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    if seq_lens is None or hc_hidden_states.shape[0] != sum(seq_lens):
+        return
+    os.makedirs(_HC_DUMP_DIR, exist_ok=True)
+    ids_cpu = input_ids.cpu()
+    hc_cpu = hc_hidden_states.to(torch.bfloat16).cpu()
+    start = 0
+    for i, n in enumerate(seq_lens):
+        torch.save(
+            {
+                "ids": ids_cpu[start : start + n].clone(),
+                "hc": hc_cpu[start : start + n].clone(),
+                "prefix": int(prefix_lens[i]) if prefix_lens is not None else 0,
+            },
+            os.path.join(_HC_DUMP_DIR, f"{_hc_dump_count:08d}.pt"),
+        )
+        _hc_dump_count += 1
+        start += n
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2619,6 +2665,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         hc_hidden_states = self.model.last_hc_hidden_states
+        if _HC_DUMP_DIR and hc_hidden_states is not None:
+            _dump_target_hc(input_ids, hc_hidden_states, forward_batch)
         if (
             hc_hidden_states is not None
             and not self.capture_aux_hidden_states

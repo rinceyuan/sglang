@@ -146,9 +146,9 @@ class GroupedGemmaRMSNorm(nn.Module):
 
 
 def _sm120_qwen_request_rows() -> int:
-    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+    from sglang.srt.layers.quantization.unquant import hc_qwen_request_rows
 
-    return sm120_qwen_request_rows()
+    return hc_qwen_request_rows()
 
 
 class GatedResidual(nn.Module):
@@ -207,7 +207,7 @@ class GatedResidual(nn.Module):
             self._sm120_mix_ok = (
                 not _is_npu
                 and torch.cuda.is_available()
-                and torch.cuda.get_device_capability() == (12, 0)
+                and torch.cuda.get_device_capability() in ((12, 0), (8, 6))
                 and self.hc_count == 4
                 and self.hidden_size == 2048
                 and lowrank == 256

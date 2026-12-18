@@ -68,9 +68,10 @@ struct alignas(32) u32x8 {
   uint32_t v[8];
 };
 
-// One 32-byte access per lane. .v8.b32 needs PTX ISA 8.8 (CUDA 12.9); older
-// toolkits issue the same bytes as two 16-byte accesses with the same qualifiers.
-#if CUDA_VERSION >= 12090
+// One 32-byte access per lane. .v8.b32 needs PTX ISA 8.8 (CUDA 12.9) and sm_100+; older
+// toolkits and pre-Blackwell targets (e.g. sm_86) issue the same bytes as two 16-byte
+// accesses with the same qualifiers.
+#if CUDA_VERSION >= 12090 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #define HC_MIX_SM120_LOAD(QUAL, r, ptr)                                                                                \
   asm volatile(                                                                                                        \
       "ld.global" QUAL ".v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"                                               \

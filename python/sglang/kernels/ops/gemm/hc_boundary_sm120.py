@@ -31,6 +31,20 @@ def _module() -> Module:
     )
 
 
+@cache_once
+def _persistent_module() -> Module:
+    return load_jit(
+        "hc_boundary_persistent_sm120",
+        cuda_files=["gemm/hc_boundary_persistent_sm120.cuh"],
+        cuda_wrappers=[
+            (
+                "hc_boundary_persistent",
+                "sglang::hc_boundary_sm120::hc_boundary_persistent",
+            ),
+        ],
+    )
+
+
 def hc_boundary_sm120(
     x: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -40,11 +54,13 @@ def hc_boundary_sm120(
     eps: float,
     combine: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     x_out: Optional[torch.Tensor] = None,
+    persistent: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return (mixed [M, 2048], hyper_input [M, 8192], normed, gate [M, 4] fp32).
 
     With ``combine = (block_output, gate_prev)``, ``x`` is the previous
     residual and the combined hyper input is written to ``x_out``.
+    ``persistent`` runs 1..4 rows as one cooperative launch (bit-identical).
     """
     rows = x.shape[0]
     normed = torch.empty_like(x)
@@ -66,7 +82,12 @@ def hc_boundary_sm120(
             copy_back, x_out = x_out, torch.empty_like(x)
     else:
         y, gate_in, x_out = x, x, x
-    _module().hc_boundary(
+    kernel = (
+        _persistent_module().hc_boundary_persistent
+        if persistent
+        else _module().hc_boundary
+    )
+    kernel(
         x,
         y,
         gate_in,
