@@ -42,10 +42,18 @@ else:
     VocabShard = _provider_vocab_shard
 
 
-def spec_allows_vocab_shards(spec) -> bool:
-    """Whether the server's verify rule can accept or reject on shard keys."""
+def spec_allows_vocab_shards(spec, info=None) -> bool:
+    """Whether the server's verify rule can accept or reject on shard keys. Under
+    SGLANG_DRAFT_Q_SPARSE an all-greedy batch verifies by argmax and never reads q."""
     return (
-        not spec.speculative_use_rejection_sampling
+        (
+            not spec.speculative_use_rejection_sampling
+            or (
+                info is not None
+                and bool(info.is_all_greedy)
+                and envs.SGLANG_DRAFT_Q_SPARSE.get()
+            )
+        )
         and spec.speculative_accept_threshold_single == 1.0
         and spec.speculative_accept_threshold_acc == 1.0
     )

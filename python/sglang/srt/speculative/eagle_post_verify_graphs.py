@@ -128,12 +128,13 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
+        sparse_rej_top_k = _sparse_rej_top_k(verify_input)
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
             or verify_input.topk != 1
             or batch.hisparse_coordinator is not None
-            or verify_input.draft_probs is not None
+            or (verify_input.draft_probs is not None and sparse_rej_top_k is None)
             or adjusts_logits(info, has_grammar=batch.has_grammar)
             # the replayed sampling view carries no seeds and no min-p
             or info.sampling_seed is not None
@@ -159,6 +160,7 @@ class EaglePostVerifyGraphs:
             logits_output.next_token_logits.data_ptr(),
             # shards borrow the full logits storage, so the pointer alone is ambiguous
             logits_output.next_token_logits_vocab_shard is not None,
+            sparse_rej_top_k,
         )
 
     def _make_slot(
@@ -286,7 +288,7 @@ def _sample(slot: SimpleNamespace, speculative_runtime_hooks: Any) -> tuple:
         retrieve_next_token=staged["retrieve_next_token"],
         retrieve_next_sibling=staged["retrieve_next_sibling"],
         tree_topk=1,
-        draft_probs=None,
+        draft_probs=staged.get("draft_probs"),
         custom_mask=None,
         positions=None,
     )
@@ -481,6 +483,24 @@ class _PostVerifyGraphs:
         )
 
 
+def _sparse_rej_top_k(verify_input: Any) -> Optional[int]:
+    """The compact support width when this round's sparse-q rejection verify (SGLANG_DRAFT_Q_SPARSE)
+    can be graphed: packed sparse q, chain verify without block verification."""
+    from sglang.srt.runtime_context import get_spec
+
+    if (
+        verify_input.draft_probs is None
+        or not envs.SGLANG_DRAFT_Q_SPARSE.get()
+        or verify_input.draft_probs.dim() != 3
+        or verify_input.draft_probs.shape[-1] != 2 * 64
+        or get_spec().speculative_use_block_verification
+    ):
+        return None
+    from sglang.srt.speculative import eagle_utils
+
+    return eagle_utils._SPARSE_REJ_TOP_K
+
+
 def _post_verify_inputs(
     batch: ScheduleBatch,
     verify_input: Any,
@@ -501,6 +521,8 @@ def _post_verify_inputs(
         inputs.update(
             temperatures=info.temperatures, top_ks=info.top_ks, top_ps=info.top_ps
         )
+    if verify_input.draft_probs is not None:
+        inputs["draft_probs"] = verify_input.draft_probs
     if batch.mamba_track_indices is not None:
         inputs["track_indices"] = batch.mamba_track_indices
     if state_slots is not None:

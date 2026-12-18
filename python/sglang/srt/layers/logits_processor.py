@@ -646,7 +646,7 @@ class LogitsProcessor(nn.Module):
             # request seeds stay on stock seeded sampling
             has_local_keys=self._sharded_verify_temperature_keys
             and info.sampling_seed is None,
-        ) and spec_allows_vocab_shards(get_spec())
+        ) and spec_allows_vocab_shards(get_spec(), info)
 
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         if not self.sharded_verify:
@@ -868,6 +868,20 @@ class LogitsProcessor(nn.Module):
         out = self._borrow_shard_logits_buffer(
             hidden_states, lm_head, logits_metadata.next_token_logits_buffer
         )
+        codes = getattr(lm_head, "verify_prescreen_codes", None)
+        if not getattr(self, "_shard_logits_logged", False):
+            self._shard_logits_logged = True
+            logger.info(
+                f"verify shard logits: rows={hidden_states.shape[0]} prescreen={codes is not None}"
+            )
+        if codes is not None and self.logit_scale is None:
+            from sglang.kernels.ops.gemm import lmhead_prescreen
+
+            if lmhead_prescreen.supports(hidden_states, lm_head.weight):
+                # Shards imply an all-greedy batch here: exact argmax, -inf off the candidates.
+                return lmhead_prescreen.greedy_lm_head(
+                    hidden_states, lm_head.weight, codes, lm_head.verify_prescreen_scales, out=out
+                )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
@@ -1422,6 +1436,19 @@ class LogitsProcessor(nn.Module):
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         quant_method = getattr(lm_head, "quant_method", None)
+        draft_codes = getattr(lm_head, "draft_w8a16_codes", None)
+        if (
+            draft_codes is not None
+            and embedding_bias is None
+            and hidden_states.dim() == 2
+            and 1 <= hidden_states.shape[0] <= 16
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.gemm.w8a16_small_m import w8a16_small_m_gemm
+
+            return w8a16_small_m_gemm(
+                hidden_states.contiguous(), draft_codes, lm_head.draft_w8a16_scales
+            )
         if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
             # This is a LoRA-wrapped module, use its forward method
             logits = lm_head(hidden_states)

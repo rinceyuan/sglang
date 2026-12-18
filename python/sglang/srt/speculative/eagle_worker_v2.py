@@ -116,8 +116,10 @@ from sglang.srt.speculative.spec_utils import (
     load_token_map,
     renorm_draft_probs,
     sample_draft_proposal,
+    _DRAFT_Q_KMAX,
     scatter_draft_probs_to_target_vocab,
     select_top_k_tokens,
+    sparse_draft_q_to_target,
     simulated_acc_len_generator,
     spec_stage_span,
     use_fused_draft_sample,
@@ -339,6 +341,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     @property
     def draft_probs_vocab_size(self) -> int:
         """Vocabulary width of draft probabilities before verification."""
+        if envs.SGLANG_DRAFT_Q_SPARSE.get():
+            return 2 * _DRAFT_Q_KMAX
         if self.hot_token_id is not None:
             return self.hot_token_id.shape[0]
         return self.draft_runner.model_config.vocab_size
@@ -446,11 +450,70 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if self.hot_token_id is not None and head is not None:
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
-                head.data = head.data[self.hot_token_id]
+                head.data = self._local_hot_rows(head, target_lm_head)
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            if self.hot_token_id is not None and head is not None:
+                self._maybe_quantize_draft_head(head)
+
+    def _maybe_quantize_draft_head(self, head: torch.Tensor) -> None:
+        """Attach an INT8 group-128 copy of the hot-vocab draft head for SM86 small-M logits.
+
+        Only the draft's proposals see it; verification samples from the target's head.
+        """
+        lm_head = getattr(self.draft_runner.model, "lm_head", None)
+        if not (
+            envs.SGLANG_DRAFT_LM_HEAD_INT8.get()
+            and lm_head is not None
+            and head.is_cuda
+            and torch.cuda.get_device_capability(head.device) == (8, 6)
+            and head.dtype == torch.bfloat16
+            and head.dim() == 2
+            and head.shape[1] % 128 == 0
+        ):
+            return
+        n, k = head.shape
+        groups = head.float().view(n, k // 128, 128)
+        scales = (groups.abs().amax(-1) / 127.0).clamp_min(1e-12).to(torch.bfloat16)
+        q = torch.round(groups / scales.float().unsqueeze(-1)).clamp_(-127, 127)
+        lm_head.draft_w8a16_codes = (q.to(torch.int16) + 128).to(torch.uint8).view(n, k).contiguous()
+        lm_head.draft_w8a16_scales = scales.contiguous()
+
+    def _local_hot_rows(self, head: torch.Tensor, target_lm_head) -> torch.Tensor:
+        """This rank's lm_head rows for the draft's hot vocab.
+
+        A vocab-parallel head holds one contiguous id range per TP rank, and the draft
+        logits all-gather concatenates the ranks' columns in rank order. The hot rows are
+        collected from their owning shards with one all-reduce (each row is nonzero on
+        exactly one rank, so the sum is exact), then rank r keeps the r-th equal slice,
+        so column i of the gathered logits is hot_token_id[i] whatever shards the ids
+        come from.
+        """
+        hot = self.hot_token_id
+        tp_size = getattr(target_lm_head, "tp_size", 1) if target_lm_head is not None else 1
+        if tp_size == 1 or head.shape[0] * tp_size != getattr(
+            target_lm_head, "num_embeddings_padded", -1
+        ):
+            return head.data[hot]
+        if hot.numel() % tp_size:
+            raise ValueError(
+                f"--speculative-token-map: {hot.numel()} ids do not split evenly over "
+                f"{tp_size} TP ranks"
+            )
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        per_rank = head.shape[0]
+        rank = target_lm_head.shard_indices.padded_org_vocab_start_index // per_rank
+        rows = torch.zeros(
+            (hot.numel(), head.shape[1]), dtype=head.dtype, device=head.device
+        )
+        mine = (hot >= rank * per_rank) & (hot < (rank + 1) * per_rank)
+        rows[mine] = head.data[hot[mine] - rank * per_rank]
+        torch.distributed.all_reduce(rows, group=get_tp_group().device_group)
+        k = hot.numel() // tp_size
+        return rows[rank * k : (rank + 1) * k].clone()
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -962,6 +1025,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
                         forward_batch.sampling_info.top_ks,
+                        top_ps=forward_batch.sampling_info.top_ps,
                         sampling_seed=forward_batch.sampling_info.sampling_seed,
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
@@ -1043,6 +1107,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if draft_probs_list is None:
             return None
         draft_probs = torch.stack(draft_probs_list, dim=1)
+        if envs.SGLANG_DRAFT_Q_SPARSE.get():
+            return sparse_draft_q_to_target(
+                draft_probs,
+                self.hot_token_id if self.draft_probs_need_vocab_scatter else None,
+            )
         if not self.draft_probs_need_vocab_scatter:
             return draft_probs
         draft_probs = scatter_draft_probs_to_target_vocab(
@@ -1319,10 +1388,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
                 # Greedy argmax is free in the fused kernel; the stock chain would add a full-vocab one.
-                batch.sampling_info.top_ks if self.use_fused_draft_sample else None,
+                batch.sampling_info.top_ks if (self.use_fused_draft_sample or envs.SGLANG_DRAFT_Q_TRUNC.get() or envs.SGLANG_DRAFT_Q_SPARSE.get()) else None,
+                top_ps=batch.sampling_info.top_ps,
                 sampling_seed=batch.sampling_info.sampling_seed,
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
+                all_greedy=bool(batch.sampling_info.is_all_greedy),
             )
         else:
             probs = renorm_draft_probs(
@@ -1508,9 +1579,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
                     batch.sampling_info.top_ks,
+                    top_ps=batch.sampling_info.top_ps,
                     sampling_seed=batch.sampling_info.sampling_seed,
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
+                    all_greedy=bool(batch.sampling_info.is_all_greedy),
                 )
             if self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
@@ -2286,6 +2359,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
+        if envs.SGLANG_DRAFT_Q_SPARSE.get():
+            from sglang.srt.speculative.eagle_utils import set_sparse_rej_max_top_k
+
+            set_sparse_rej_max_top_k(batch)
         return run_eagle_verify(
             batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
