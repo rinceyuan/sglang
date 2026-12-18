@@ -7,6 +7,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.moe import marlin_fast_path
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
@@ -141,6 +142,15 @@ def swiglu_limit_func(
         up = torch.clamp(up, min=-swiglu_limit, max=swiglu_limit)
 
     output.copy_(F.silu(gate) * up)
+
+
+def marlin_moe_block_size_m(num_tokens: int, topk: int, num_experts: int) -> int:
+    """moe_align block size fused_marlin_moe uses for these shapes."""
+    # TODO: tune this further for specific models
+    for block_size_m in [8, 16, 32, 48, 64]:
+        if num_tokens * topk / num_experts / block_size_m < 0.9:
+            break
+    return block_size_m
 
 
 def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
@@ -312,14 +322,22 @@ def fused_marlin_moe(
         )
 
     # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
+    block_size_m = marlin_moe_block_size_m(M, topk, E)
 
     if global_num_experts == -1:
         global_num_experts = E
-    if (
+    # The fused router + align launch (SGLANG_MOE_FUSED_ROUTE_ALIGN) already
+    # aligned exactly these ids for this block size.
+    precomputed_align = (
+        marlin_fast_path.take_align(topk_ids, block_size_m, global_num_experts)
+        if expert_map is None
+        else None
+    )
+    if precomputed_align is not None:
+        sorted_token_ids = precomputed_align.sorted_token_ids
+        expert_ids = precomputed_align.expert_ids
+        num_tokens_post_padded = precomputed_align.num_tokens_post_padded
+    elif (
         M == 1
         and topk <= 32
         and expert_map is None
@@ -504,6 +522,30 @@ def fused_marlin_moe(
     else:
         if routed_scaling_factor is None:
             routed_scaling_factor = 1.0
+
+        # SGLANG_MOE_FUSED_SHARED_COMBINE: the top-k sum also adds the gated
+        # shared-expert output, bit-identical to moe_sum_reduce followed by
+        # fused_gate_sigmoid_mul_add.
+        combine = (
+            marlin_fast_path.take_combine(output)
+            if intermediate_cache3.dtype == torch.bfloat16
+            else None
+        )
+        if combine is not None:
+            from sglang.kernels.ops.moe.moe_sum_shared_gate import (
+                moe_sum_shared_gate,
+            )
+
+            if combine.ready is not None:
+                torch.cuda.current_stream().wait_event(combine.ready)
+            moe_sum_shared_gate(
+                intermediate_cache3,
+                combine.shared_output,
+                combine.gate,
+                output,
+                routed_scaling_factor,
+            )
+            return output
 
         moe_sum_reduce(
             intermediate_cache3,
