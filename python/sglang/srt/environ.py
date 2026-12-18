@@ -350,6 +350,16 @@ class Envs:
     SGLANG_W8A16_SMALL_M_GEMV = EnvBool(False)
     # Small-M (<= 16 rows) Triton GEMM for unquantized bf16 linear layers on SM86 (cuBLAS fallback).
     SGLANG_BF16_SMALL_M_GEMV = EnvBool(False)
+    # Shared-expert act_and_mul + int8 down_proj as one CUDA GEMV (SiLU-mul prologue, act_and_mul's rounding)
+    # for <= 8 rows on SM86; replaces two launches on the shared-expert path.
+    SGLANG_W8A16_FUSED_SILU_DOWN = EnvBool(False)
+    # Qwen MoE decode (Marlin experts, 2..8 tokens): one CUDA launch for the softmax router
+    # (route_warp) and moe_align instead of two. Bit-identical routing and alignment.
+    SGLANG_MOE_FUSED_ROUTE_ALIGN = EnvBool(False)
+    # Qwen MoE dual-stream decode (Marlin experts): the shared-expert sigmoid gate is computed on
+    # the shared-expert stream and the gated add is folded into the top-k sum, removing one
+    # kernel from the routed-experts critical path. Bit-identical output.
+    SGLANG_MOE_FUSED_SHARED_COMBINE = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
