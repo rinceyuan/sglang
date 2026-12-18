@@ -67,6 +67,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    marlin_fast_path,
     reduce_moe_output,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
@@ -321,9 +322,45 @@ class Qwen2MoeMLP(nn.Module):
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
             return x
+        fused = _fused_silu_down(self, gate_up)
+        if fused is not None:
+            return fused
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+
+def _fused_silu_down(mlp, gate_up):
+    """act_and_mul + int8 down_proj in one CUDA GEMV for decode-sized batches, or None."""
+    if not envs.SGLANG_W8A16_FUSED_SILU_DOWN.get():
+        return None
+    down = mlp.down_proj
+    codes = getattr(down, "w8a16_codes", None)
+    if (
+        codes is None
+        or down.reduce_results
+        or getattr(down, "use_decode_attn_tp", False)
+        or down.bias is not None
+        or gate_up.dim() != 2
+        or not (1 <= gate_up.shape[0] <= 8)
+        or gate_up.dtype != torch.bfloat16
+        or gate_up.stride(-1) != 1
+        or codes.shape[1] != 256
+        or gate_up.shape[1] != 2 * codes.shape[1]
+    ):
+        return None
+    from sglang.kernels.ops.gemm.w8a16_gemv_cuda import gemv
+
+    return gemv(
+        gate_up,
+        codes,
+        down.w8a16_scales,
+        tpr=16,
+        rows=1,
+        chunks=1,
+        threads=128,
+        silu_mul=True,
+    )
 
 
 def _smallm_router_topk_output(block, hidden_states):
@@ -805,6 +842,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 return self.experts(hidden_states, topk_output)
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
+        if not defer_finalize and self._fused_route_align_static_ok():
+            fast = self._fused_route_align(router_logits)
+            if fast is not None:
+                topk_output, align = fast
+                with marlin_fast_path.provide_align(align):
+                    return self.experts(hidden_states, topk_output)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
@@ -822,6 +865,107 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
         return self.experts(hidden_states, topk_output)
+
+    def _marlin_fast_path_static_ok(self) -> bool:
+        """Static facts shared by the Marlin decode fast paths (see marlin_fast_path)."""
+        ok = getattr(self, "_marlin_fast_path_ok", None)
+        if ok is None:
+            from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+            ok = bool(
+                _is_cuda
+                and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                and not self.enable_shared_expert_fusion
+                and getattr(self.experts, "runner_backend", None)
+                == MoeRunnerBackend.MARLIN
+            )
+            self._marlin_fast_path_ok = ok
+        return ok
+
+    def _fused_route_align_static_ok(self) -> bool:
+        ok = getattr(self, "_fused_route_align_ok", None)
+        if ok is None:
+            from sglang.srt.layers.moe.topk import (
+                TopKOutputFormat,
+                can_postprocess_precomputed_topk,
+            )
+
+            cfg = self.topk.topk_config
+            ok = bool(
+                envs.SGLANG_MOE_FUSED_ROUTE_ALIGN.get()
+                and self._marlin_fast_path_static_ok()
+                and cfg.scoring_func == "softmax"
+                and not cfg.use_grouped_topk
+                and cfg.custom_routing_function is None
+                and cfg.correction_bias is None
+                and cfg.num_shared_topk_slots == 0
+                and not cfg.fused_gate_packed_ids
+                and cfg.output_format == TopKOutputFormat.STANDARD
+                and not (
+                    cfg.apply_routed_scaling_factor_on_output
+                    and cfg.routed_scaling_factor is not None
+                )
+                and not self.topk.enable_waterfill
+                and can_postprocess_precomputed_topk(cfg)
+            )
+            self._fused_route_align_ok = ok
+        return ok
+
+    def _fused_route_align(self, router_logits: torch.Tensor):
+        """Softmax top-k + moe_align in one launch (SGLANG_MOE_FUSED_ROUTE_ALIGN).
+
+        Returns (topk_output, align) or None to take the ordinary TopK path.
+        Weights/ids are bit-identical to the route_warp router TopK runs here,
+        and the align to the moe_align fused_marlin_moe would run on them.
+        """
+        from sglang.kernels.ops.moe import moe_route_align_small as route_align
+        from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+            marlin_moe_block_size_m,
+        )
+        from sglang.srt.layers.moe.topk import build_precomputed_topk_output
+
+        num_tokens, num_logits = router_logits.shape
+        cfg = self.topk.topk_config
+        if (
+            not 1 <= num_tokens <= route_align.MAX_TOKENS
+            or torch.compiler.is_compiling()
+            or is_in_tc_piecewise_cuda_graph()
+            or router_logits.stride(1) != 1
+            or router_logits.data_ptr() % 16
+            or (router_logits.stride(0) * router_logits.element_size()) % 16
+            or not route_align.covered(
+                router_logits.dtype, num_logits, cfg.top_k, "softmax"
+            )
+        ):
+            return None
+        num_token_non_padded, dispatch_info = self.topk._resolve_routing_inputs(
+            None, None
+        )
+        if num_token_non_padded is not None or dispatch_info is not None:
+            return None
+        num_experts = self.experts.num_local_experts
+        block_size = marlin_moe_block_size_m(num_tokens, cfg.top_k, num_experts)
+        topk_weights, topk_ids, sorted_ids, expert_ids, num_post = (
+            route_align.moe_route_align_small(
+                router_logits,
+                cfg.top_k,
+                block_size,
+                scoring_func="softmax",
+                renormalize=cfg.renormalize,
+                write_inactive_prefix_count=True,
+            )
+        )
+        # Routed-experts capture and the EPLB recorder, as select_experts does.
+        build_precomputed_topk_output(topk_weights, topk_ids, cfg, self.layer_id)
+        align = marlin_fast_path.PrecomputedAlign(
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=num_experts,
+            sorted_token_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_post,
+        )
+        return StandardTopKOutput(topk_weights, topk_ids, router_logits), align
 
     def _gate_shared_output_out_of_place(
         self,
@@ -878,6 +1022,34 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         else:
             shared_output = None
 
+        # SGLANG_MOE_FUSED_SHARED_COMBINE: the gate dot product runs here, off
+        # the routed critical path, and the routed top-k sum adds the gated
+        # shared output in the same launch (bit-identical to the final
+        # fused_gate_sigmoid_mul_add below).
+        combine = None
+        if (
+            use_fused_gate
+            and shared_output is not None
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and envs.SGLANG_MOE_FUSED_SHARED_COMBINE.get()
+            and self._marlin_fast_path_static_ok()
+            and not is_in_tc_piecewise_cuda_graph()
+            and hidden_states.dtype == torch.bfloat16
+            and shared_output.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and shared_output.is_contiguous()
+        ):
+            from sglang.kernels.ops.moe.moe_sum_shared_gate import (
+                shared_expert_gate_fp32,
+            )
+
+            gate = shared_expert_gate_fp32(
+                hidden_states, self.shared_expert_gate.weight.squeeze()
+            )
+            ready = torch.cuda.Event()
+            ready.record(current_stream)
+            combine = marlin_fast_path.SharedGateCombine(shared_output, gate, ready)
+
         # ===== TO BE REFACTORED ====
         # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA
         # MoE dispatch so it overlaps the down-LoRA shrink on the alt stream.
@@ -895,9 +1067,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # ===== END TO BE REFACTORED ====
 
         with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+            with marlin_fast_path.provide_combine(combine):
+                router_output = self._forward_router_experts(hidden_states)
 
         current_stream.wait_stream(self.alt_stream)
+
+        if combine is not None and combine.consumed:
+            # Already added into router_output by the combine.
+            shared_output = None
 
         if staged and unstage_shared_expert_add() is None:
             # The dispatch consumed the staging (add already enqueued); skip the caller's add.
