@@ -659,6 +659,13 @@ register_op(
     target="sglang.kernels.ops.gemm.vidu_s3_w4a8:w4a8_linear",
 )
 
+# The SM120 hyper-connection kernels also build and run on SM86 (no PDL there).
+_SM120_OR_SM86 = frozenset(
+    {
+        CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0)),
+        CapabilityRequirement.cuda(min_sm=(8, 6), max_sm=(8, 6)),
+    }
+)
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
-    register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
+    register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120_OR_SM86, module="hc_mix_sm120")
 del _fn

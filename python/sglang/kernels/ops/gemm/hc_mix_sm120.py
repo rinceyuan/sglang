@@ -54,7 +54,7 @@ def can_use_hc_mix_sm120(
     """Return whether the SM120 HC mix kernels support these operands."""
     if not (
         hyper_input.is_cuda
-        and current_arch().is_sm(12, 0)
+        and (current_arch().is_sm(12, 0) or current_arch().is_sm(8, 6))
         and not torch.compiler.is_compiling()
         and hc_count == _STREAMS
         and hidden_size == _HIDDEN

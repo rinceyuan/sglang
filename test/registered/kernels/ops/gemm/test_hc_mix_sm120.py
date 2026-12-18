@@ -19,8 +19,11 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 # A marker, not pytest.skip(): the suite runs this file as a script.
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
-    reason="SM120 required",
+    not (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() in ((12, 0), (8, 6))
+    ),
+    reason="SM120 or SM86 required",
 )
 
 
@@ -63,8 +66,14 @@ def test_hc_mix_sm120_parity_and_determinism(rows: int):
 
     mixed, normed = hc_norm_mix_sm120(x, norm_w, down, up, eps)
     ref_normed = grouped_gemma_rmsnorm(x, norm_w, 2048, eps)
-    # Fused norm must be bit-identical to grouped_gemma_rmsnorm.
-    assert torch.equal(normed, ref_normed)
+    if torch.cuda.get_device_capability() == (12, 0):
+        # Fused norm must be bit-identical to grouped_gemma_rmsnorm.
+        assert torch.equal(normed, ref_normed)
+    else:
+        # On SM86 the two kernels round rare elements (~1e-5) one bf16 ulp apart,
+        # both equally close to an fp64 reference.
+        ulps = normed.view(torch.int16).int() - ref_normed.view(torch.int16).int()
+        assert ulps.abs().max() <= 1
 
     ref_mixed = _reference_mix(ref_normed, down, up)
     torch.testing.assert_close(mixed, ref_mixed, atol=2e-2, rtol=2e-2)
@@ -109,7 +118,8 @@ def _spied_gated_residual(monkeypatch, request_rows):
     from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
     from sglang.srt.layers.quantization import unquant
 
-    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", request_rows)
+    # The HC kernels read one request's rows from _hc_qwen_request_rows (SM120 / SM86).
+    monkeypatch.setattr(unquant, "_hc_qwen_request_rows", request_rows)
     calls = []
     for module_name, name in _SM120_HC_KERNELS:
         module = importlib.import_module(module_name)
@@ -157,7 +167,7 @@ def test_batch_invariant_mode_skips_the_sm120_hc_kernels(monkeypatch):
     ],
 )
 def test_sm120_hc_kernels_serve_one_qwen_request(monkeypatch, request_rows, rows, used):
-    """Only up to one request's rows (0 off SM120 or for non-Qwen models), capped at 16."""
+    """Only up to one request's rows (0 off SM120 / SM86 or for non-Qwen models), capped at 16."""
     hc, calls = _spied_gated_residual(monkeypatch, request_rows)
     hc.mix(torch.randn(rows, 4 * 2048, device="cuda", dtype=torch.bfloat16))
     assert bool(calls) == used
