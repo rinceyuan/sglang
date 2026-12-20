@@ -364,6 +364,10 @@ class Envs:
     # INT8 (group-128) copy of a hot-vocab draft lm_head for small-M draft logits on SM86. Only the
     # draft's proposals change; verification keeps the target's bf16 lm_head.
     SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(False)
+
+    # Bit-exact one-kernel Triton FP4 compressed-KV fake quant where the native-FP8 fused kernel
+    # is unavailable (< SM89); replaces ~20 torch elementwise launches per call.
+    SGLANG_FP4_KV_FUSED_TRITON = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
