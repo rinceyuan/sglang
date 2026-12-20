@@ -959,15 +959,21 @@ class ModelRunner:
         from sglang.srt.environ import envs
         from sglang.srt.runtime_context import get_spec
 
-        if self.is_draft_worker or not envs.SGLANG_VERIFY_LMHEAD_PRESCREEN.get():
+        greedy_on = envs.SGLANG_VERIFY_LMHEAD_PRESCREEN.get()
+        topk_k = envs.SGLANG_VERIFY_LMHEAD_PRESCREEN_TOPK.get()
+        if self.is_draft_worker or not (greedy_on or topk_k > 0):
             return
         spec = get_spec()
         lm_head = getattr(self.model, "lm_head", None)
         weight = getattr(lm_head, "weight", None)
-        if not (
-            spec.speculative_algorithm is not None
+        greedy_ok = (
+            greedy_on
             and spec.speculative_use_rejection_sampling
             and envs.SGLANG_DRAFT_Q_SPARSE.get()
+        )
+        if not (
+            spec.speculative_algorithm is not None
+            and (greedy_ok or topk_k > 0)
             and isinstance(weight, torch.Tensor)
             and weight.is_cuda
             and weight.dtype == torch.bfloat16

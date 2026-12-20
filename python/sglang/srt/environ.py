@@ -356,6 +356,9 @@ class Envs:
     # whose rigorous upper bound reaches the row's best lower bound (kernels/ops/gemm/lmhead_prescreen.py).
     # Only armed when shards imply an all-greedy batch (rejection sampling + SGLANG_DRAFT_Q_SPARSE).
     SGLANG_VERIFY_LMHEAD_PRESCREEN = EnvBool(False)
+    # Exact top-K INT8 pre-screen + bf16 rescore for non-sharded target verify lm_head (e.g. T > 0 sampling).
+    # 0 disables; positive K (e.g. 64) guarantees exact bf16 top-K logits per shard and keeps l8 in the tail.
+    SGLANG_VERIFY_LMHEAD_PRESCREEN_TOPK = EnvInt(0)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
