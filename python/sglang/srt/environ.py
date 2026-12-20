@@ -383,6 +383,10 @@ class Envs:
     # Exact top-K INT8 pre-screen + bf16 rescore for non-sharded target verify lm_head (e.g. T > 0 sampling).
     # 0 disables; positive K (e.g. 64) guarantees exact bf16 top-K logits per shard and keeps l8 in the tail.
     SGLANG_VERIFY_LMHEAD_PRESCREEN_TOPK = EnvInt(0)
+    SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(False)
+    # INT4 (group-64) copy of a hot-vocab draft lm_head for small-M draft logits on SM86.
+    # Takes precedence over SGLANG_DRAFT_LM_HEAD_INT8; verification keeps the target's bf16 head.
+    SGLANG_DRAFT_LM_HEAD_INT4 = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.

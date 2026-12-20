@@ -548,13 +548,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         return rank_hot_slice(rows, rank, tp_size).clone()
 
     def _maybe_quantize_draft_head(self, head: torch.Tensor) -> None:
-        """Attach an INT8 group-128 copy of the hot-vocab draft head for SM86 small-M logits.
-
-        Only the draft's proposals see it; verification samples from the target's head.
+        """Attach an INT4 (group-64) or INT8 (group-128) copy of the hot-vocab draft head
+        for SM86 small-M logits. Only the draft's proposals see it; verification samples from
+        the target's head.
         """
+        use_int4 = envs.SGLANG_DRAFT_LM_HEAD_INT4.get()
+        use_int8 = envs.SGLANG_DRAFT_LM_HEAD_INT8.get()
         lm_head = getattr(self.draft_runner.model, "lm_head", None)
         if not (
-            envs.SGLANG_DRAFT_LM_HEAD_INT8.get()
+            (use_int4 or use_int8)
             and lm_head is not None
             and head.is_cuda
             and torch.cuda.get_device_capability(head.device) == (8, 6)
@@ -562,6 +564,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and head.dim() == 2
             and head.shape[1] % 128 == 0
         ):
+            return
+        if use_int4:
+            from sglang.kernels.ops.gemm.w4a16_small_m import (
+                quantize_weight as quant_w4,
+            )
+
+            lm_head.draft_w4a16_codes, lm_head.draft_w4a16_scales = quant_w4(head)
             return
         from sglang.kernels.ops.gemm.w8a16_small_m import quantize_weight
 
