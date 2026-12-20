@@ -1854,6 +1854,19 @@ class LogitsProcessor(nn.Module):
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         quant_method = getattr(lm_head, "quant_method", None)
+        draft_w4 = getattr(lm_head, "draft_w4a16_codes", None)
+        if (
+            draft_w4 is not None
+            and embedding_bias is None
+            and hidden_states.dim() == 2
+            and 1 <= hidden_states.shape[0] <= 16
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.gemm.w4a16_small_m import w4a16_small_m_gemm
+
+            return w4a16_small_m_gemm(
+                hidden_states.contiguous(), draft_w4, lm_head.draft_w4a16_scales
+            )
         draft_codes = getattr(lm_head, "draft_w8a16_codes", None)
         if (
             draft_codes is not None
