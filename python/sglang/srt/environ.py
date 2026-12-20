@@ -360,6 +360,10 @@ class Envs:
     # the shared-expert stream and the gated add is folded into the top-k sum, removing one
     # kernel from the routed-experts critical path. Bit-identical output.
     SGLANG_MOE_FUSED_SHARED_COMBINE = EnvBool(False)
+
+    # INT8 (group-128) copy of a hot-vocab draft lm_head for small-M draft logits on SM86. Only the
+    # draft's proposals change; verification keeps the target's bf16 lm_head.
+    SGLANG_DRAFT_LM_HEAD_INT8 = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
