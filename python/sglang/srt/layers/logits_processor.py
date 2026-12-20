@@ -1594,6 +1594,36 @@ class LogitsProcessor(nn.Module):
             and logits_metadata.forward_mode.is_target_verify()
         ):
             logits = self.verify_lm_head(hidden_states)
+        prescreen_topk = envs.SGLANG_VERIFY_LMHEAD_PRESCREEN_TOPK.get()
+        if (
+            logits is None
+            and prescreen_topk > 0
+            and embedding_bias is None
+            and logits_metadata.forward_mode.is_target_verify()
+            and not logits_metadata.extend_return_logprob
+            and not self.use_fp32_lm_head
+            and not self.use_fp32_lm_head_output
+            and not hasattr(lm_head, "set_lora")
+        ):
+            codes = getattr(lm_head, "verify_prescreen_codes", None)
+            if codes is not None:
+                from sglang.kernels.ops.gemm import lmhead_prescreen
+
+                if lmhead_prescreen.supports(hidden_states, lm_head.weight):
+                    if keeps_lm_head_dtype:
+                        logits_buffer = self._borrow_logits_buffer_storage(
+                            hidden_states=hidden_states,
+                            lm_head=lm_head,
+                            backing=logits_buffer,
+                        )
+                    logits = lmhead_prescreen.topk_lm_head(
+                        hidden_states,
+                        lm_head.weight,
+                        codes,
+                        lm_head.verify_prescreen_scales,
+                        top_k=prescreen_topk,
+                        out=logits_buffer,
+                    )
         if logits is None:
             if keeps_lm_head_dtype:
                 logits_buffer = self._borrow_logits_buffer_storage(

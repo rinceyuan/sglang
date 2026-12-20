@@ -290,3 +290,179 @@ def greedy_lm_head(
         num_stages=3,
     )
     return out
+
+
+CAP_TOPK = 1024
+
+
+@triton.jit
+def _prescreen_topk_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    lo_ptr,
+    hi_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    sxm,
+    sqn,
+    ssn,
+    sl,
+    so,
+    BLOCK_N: tl.constexpr,
+    GK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rn = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    rm = tl.arange(0, 16)
+    rk = tl.arange(0, GK)
+    nmask = rn < N
+    mmask = rm < M
+    acc = tl.zeros((16, BLOCK_N), tl.float32)
+    bnd = tl.zeros((16, BLOCK_N), tl.float32)
+    for g in range(0, K // GK):
+        k0 = g * GK
+        w = tl.load(
+            q_ptr + rn[:, None] * sqn + (k0 + rk)[None, :],
+            mask=nmask[:, None],
+            other=128,
+        )
+        qb = (w.to(tl.int32) - 128).to(tl.bfloat16)
+        x = tl.load(
+            x_ptr + rm[:, None] * sxm + (k0 + rk)[None, :],
+            mask=mmask[:, None],
+            other=0.0,
+        )
+        d = tl.dot(x, tl.trans(qb))
+        s = tl.load(s_ptr + rn * ssn + g, mask=nmask, other=0.0).to(tl.float32)
+        acc += d * s[None, :]
+        hn = tl.sum(tl.abs(x.to(tl.float32)), 1)
+        bnd += hn[:, None] * s[None, :]
+    bnd = bnd * (0.5 * 1.15) + 1e-3
+    omask = mmask[:, None] & nmask[None, :]
+    offs = rm[:, None] * sl + rn[None, :]
+    tl.store(
+        out_ptr + rm[:, None] * so + rn[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=omask,
+    )
+    tl.store(lo_ptr + offs, acc - bnd, mask=omask)
+    tl.store(hi_ptr + offs, acc + bnd, mask=omask)
+
+
+@triton.jit
+def _select_topk_kernel(
+    hi_ptr,
+    tau_ptr,
+    cnt_ptr,
+    ids_ptr,
+    N,
+    sl,
+    stau,
+    K_IDX,
+    CAPC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(1)
+    rn = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    nmask = rn < N
+    hi = tl.load(hi_ptr + row * sl + rn, mask=nmask, other=float("-inf"))
+    tau = tl.load(tau_ptr + row * stau + K_IDX)
+    cand = nmask & (hi >= tau)
+    slot = tl.atomic_add(cnt_ptr + row + tl.zeros((BLOCK,), tl.int32), 1, mask=cand)
+    tl.store(ids_ptr + row * CAPC + slot, rn, mask=cand & (slot < CAPC))
+
+
+def topk_lm_head(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    top_k: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """[M, N] logits whose per-row top-k tokens and values are exact bf16 (from rescoring every
+    candidate whose rigorous upper bound reaches the row's K-th largest lower bound); non-candidate
+    tail logits hold the INT8 approximation l8 so full-vocab top-p normalization stays accurate.
+    Under vocab-parallel TP, every global top-k token is also in its owning shard's local top-k,
+    so per-shard invocation preserves the exact global top-k without cross-rank sync."""
+    from flashinfer import top_k as flashinfer_top_k
+
+    x = x.contiguous()
+    m, k = x.shape
+    n = weight.shape[0]
+    k_eff = min(int(top_k), n)
+    if out is None:
+        out = torch.empty((m, n), dtype=weight.dtype, device=x.device)
+    lo = torch.empty((m, n), dtype=torch.float32, device=x.device)
+    hi = torch.empty((m, n), dtype=torch.float32, device=x.device)
+    cnt = torch.zeros((m,), dtype=torch.int32, device=x.device)
+    ids = torch.empty((m, CAP_TOPK), dtype=torch.int32, device=x.device)
+    _prescreen_topk_kernel[(triton.cdiv(n, 32),)](
+        x,
+        codes,
+        scales,
+        lo,
+        hi,
+        out,
+        m,
+        n,
+        k,
+        x.stride(0),
+        codes.stride(0),
+        scales.stride(0),
+        lo.stride(0),
+        out.stride(0),
+        BLOCK_N=32,
+        GK=GROUP,
+        num_warps=4,
+        num_stages=3,
+    )
+    tau_vals, _ = flashinfer_top_k(lo, k_eff, sorted=True, deterministic=False)
+    _select_topk_kernel[(triton.cdiv(n, 1024), m)](
+        hi,
+        tau_vals,
+        cnt,
+        ids,
+        n,
+        hi.stride(0),
+        tau_vals.stride(0),
+        k_eff - 1,
+        CAPC=CAP_TOPK,
+        BLOCK=1024,
+        num_warps=4,
+    )
+    _rescore_kernel[(CAP_TOPK, m)](
+        x,
+        weight,
+        cnt,
+        ids,
+        out,
+        k,
+        x.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        CAPC=CAP_TOPK,
+        BK=512,
+        num_warps=4,
+    )
+    _fallback_kernel[(triton.cdiv(n, 32),)](
+        x,
+        weight,
+        cnt,
+        out,
+        m,
+        n,
+        k,
+        x.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        CAPC=CAP_TOPK,
+        BN=32,
+        BK=128,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out

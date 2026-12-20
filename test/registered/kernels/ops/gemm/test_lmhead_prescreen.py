@@ -9,10 +9,12 @@ import torch
 
 from sglang.kernels.ops.gemm.lmhead_prescreen import (
     CAP,
+    CAP_TOPK,
     GROUP,
     greedy_lm_head,
     quantize,
     supports,
+    topk_lm_head,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -109,6 +111,76 @@ def test_supports():
     assert not supports(x.half(), w.half())
     assert not supports(x[:, :192], w[:, :192])  # K % 128 != 0
     assert not supports(x.cpu(), w.cpu())
+
+
+@pytest.mark.parametrize("top_k", [1, 20, 64])
+@pytest.mark.parametrize("m", [1, 4, 16])
+@torch.inference_mode()
+def test_topk_lm_head_exact_top_k_and_finite_tail(m, top_k):
+    gen = torch.Generator(device="cuda").manual_seed(100 * m + top_k)
+    n, k = 8192, 2048
+    w = _head(n, k, gen)
+    # Mix random noise with head-row directions to produce realistic sharp logits.
+    dirs = w[torch.randint(0, n, (m, 4), device="cuda", generator=gen)].float().mean(1)
+    x = (
+        torch.randn((m, k), device="cuda", generator=gen) * 0.5
+        + dirs / dirs.norm(dim=-1, keepdim=True) * (k**0.5) * 0.5
+    )
+    x = (x / x.pow(2).mean(-1, keepdim=True).sqrt() * 2.0).bfloat16()
+    codes, scales = quantize(w)
+
+    out = topk_lm_head(x, w, codes, scales, top_k=top_k)
+    ref = (x @ w.T).float()
+
+    assert out.dtype == torch.bfloat16 and out.shape == (m, n)
+    assert torch.isfinite(out.float()).all()
+    ref_v, ref_i = ref.topk(top_k, dim=-1)
+    out_v, out_i = out.float().topk(top_k, dim=-1)
+    # Every top-k value matches the bf16 reference within 1 bf16 ulp (fp32 sum order).
+    torch.testing.assert_close(out_v, ref_v, atol=2e-2, rtol=8e-3)
+    # Tail preserves the INT8 approximation (within the quantization bound), not -inf.
+    assert (out.float() - ref).abs().max() < 2.0
+
+
+@torch.inference_mode()
+def test_topk_lm_head_tp2_shards_preserve_global_top_k():
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    n, k, top_k = 16384, 2048, 32
+    w = _head(n, k, gen)
+    dirs = w[torch.randint(0, n, (4, 6), device="cuda", generator=gen)].float().mean(1)
+    x = (
+        torch.randn((4, k), device="cuda", generator=gen) * 0.4
+        + dirs / dirs.norm(dim=-1, keepdim=True) * (k**0.5) * 0.6
+    )
+    x = (x / x.pow(2).mean(-1, keepdim=True).sqrt() * 2.5).bfloat16()
+    shards = w.chunk(2, dim=0)
+    outs = []
+    for sh in shards:
+        sh = sh.contiguous()
+        c, s = quantize(sh)
+        outs.append(topk_lm_head(x, sh, c, s, top_k=top_k))
+    combined = torch.cat(outs, dim=-1).float()
+    ref = (x @ w.T).float()
+    torch.testing.assert_close(
+        combined.topk(top_k, dim=-1).values,
+        ref.topk(top_k, dim=-1).values,
+        atol=2e-2,
+        rtol=8e-3,
+    )
+
+
+@torch.inference_mode()
+def test_topk_lm_head_overflow_falls_back_to_full_bf16():
+    gen = torch.Generator(device="cuda").manual_seed(9)
+    n, k = 2 * CAP_TOPK, 1024
+    w = _head(1, k, gen).expand(n, k).contiguous()
+    w[: n // 2] += _head(n // 2, k, gen) * 1e-3
+    x = torch.randn((2, k), device="cuda", generator=gen).bfloat16()
+    codes, scales = quantize(w)
+
+    out = topk_lm_head(x, w, codes, scales, top_k=20)
+    assert torch.isfinite(out.float()).all()
+    torch.testing.assert_close(out.float(), (x @ w.T).float(), atol=2e-2, rtol=8e-3)
 
 
 if __name__ == "__main__":
