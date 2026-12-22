@@ -185,3 +185,46 @@ def test_topk_lm_head_overflow_falls_back_to_full_bf16():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("m", [1, 4, 8])
+@torch.inference_mode()
+def test_draft_proposal_unchanged_by_topk_prescreen(m, monkeypatch):
+    """SGLANG_DRAFT_LM_HEAD_PRESCREEN: a chain draft reads only the top-64 logits (argmax, or
+    the sparse q), so the pre-screened head must propose what the bf16 head proposes."""
+    from sglang.srt.environ import envs
+    from sglang.srt.speculative.spec_utils import _DRAFT_Q_KMAX, _sample_sparse_draft_q
+
+    monkeypatch.setattr(envs.SGLANG_DRAFT_Q_SHARPEN, "get", lambda: 0.8)
+    gen = torch.Generator(device="cuda").manual_seed(100 + m)
+    n, k = 12288, 2048
+    w = _head(n, k, gen)
+    x = torch.randn((m, k), device="cuda", generator=gen).bfloat16()
+    codes, scales = quantize(w)
+    ref = torch.nn.functional.linear(x, w)
+    out = topk_lm_head(x, w, codes, scales, _DRAFT_Q_KMAX)
+
+    assert torch.equal(out.float().argmax(-1), ref.float().argmax(-1))
+    temps = torch.full((m,), 0.9, device="cuda")
+    top_ks = torch.full((m,), 20, dtype=torch.int32, device="cuda")
+    top_ps = torch.full((m,), 0.95, device="cuda")
+    seeds = torch.arange(m, device="cuda", dtype=torch.int64) + 7
+    pos = torch.arange(m, device="cuda", dtype=torch.int64) + 100
+    q_ref, _, x_ref = _sample_sparse_draft_q(
+        ref, temps, top_ks, top_ps, sampling_seeds=seeds, positions=pos, draft_step=1
+    )
+    q_out, _, x_out = _sample_sparse_draft_q(
+        out, temps, top_ks, top_ps, sampling_seeds=seeds, positions=pos, draft_step=1
+    )
+    kmax = _DRAFT_Q_KMAX
+
+    def dense(q):  # order-free: ties in the top-64 may sort either way
+        d = torch.zeros((m, n), device="cuda")
+        return d.scatter_add_(1, q[:, kmax:].long(), q[:, :kmax])
+
+    torch.testing.assert_close(dense(q_out), dense(q_ref), rtol=0, atol=2e-3)
+    for xo in (
+        x_out,
+        x_ref,
+    ):  # both proposals are draws with q > 0 from the same support
+        assert (dense(q_ref).gather(1, xo.long()) > 0).all()

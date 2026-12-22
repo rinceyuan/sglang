@@ -387,6 +387,9 @@ class Envs:
     # INT4 (group-64) copy of a hot-vocab draft lm_head for small-M draft logits on SM86.
     # Takes precedence over SGLANG_DRAFT_LM_HEAD_INT8; verification keeps the target's bf16 head.
     SGLANG_DRAFT_LM_HEAD_INT4 = EnvBool(False)
+    # Exact top-64 INT8 pre-screen + bf16 rescore for a hot-vocab chain (topk=1) draft lm_head: greedy drafts and
+    # the sparse q (SGLANG_DRAFT_Q_SPARSE) only read the top-64 draft logits, so proposals are unchanged.
+    SGLANG_DRAFT_LM_HEAD_PRESCREEN = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.

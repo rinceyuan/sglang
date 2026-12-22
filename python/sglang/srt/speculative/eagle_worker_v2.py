@@ -486,6 +486,44 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if self.hot_token_id is not None and head is not None:
                 self._maybe_quantize_draft_head(head)
             self._maybe_quantize_draft_lm_head()
+            if self.hot_token_id is not None and head is not None:
+                self._maybe_attach_draft_head_prescreen(head)
+
+    def _maybe_attach_draft_head_prescreen(self, head: torch.Tensor) -> None:
+        """SGLANG_DRAFT_LM_HEAD_PRESCREEN: INT8 copy of the hot-vocab draft head for an exact
+        top-K pre-screen (kernels/ops/gemm/lmhead_prescreen.topk_lm_head). Only armed when every
+        consumer of the draft logits reads the top-K alone: a chain draft (topk=1) whose proposal
+        is the argmax, or the sparse q of rejection sampling. Each shard keeps its exact local
+        top-K, so the gathered logits hold the exact global top-K."""
+        from sglang.srt.speculative.spec_utils import _DRAFT_Q_KMAX
+
+        lm_head = getattr(self.draft_runner.model, "lm_head", None)
+        rejection = get_spec().speculative_use_rejection_sampling
+        if not (
+            envs.SGLANG_DRAFT_LM_HEAD_PRESCREEN.get()
+            and lm_head is not None
+            and self.topk == 1
+            and (not rejection or envs.SGLANG_DRAFT_Q_SPARSE.get())
+            and getattr(lm_head, "draft_w4a16_codes", None) is None
+            and getattr(lm_head, "draft_w8a16_codes", None) is None
+            and getattr(lm_head, "weight", None) is head
+            and head.is_cuda
+            and not _is_hip
+            and head.dtype == torch.bfloat16
+            and head.dim() == 2
+            and head.shape[1] % 128 == 0
+        ):
+            return
+        from sglang.kernels.ops.gemm.lmhead_prescreen import quantize
+
+        lm_head.draft_prescreen_codes, lm_head.draft_prescreen_scales = quantize(
+            head.data
+        )
+        lm_head.draft_prescreen_topk = _DRAFT_Q_KMAX
+        logger.info(
+            f"draft lm_head pre-screen armed: INT8 copy {tuple(head.shape)}, "
+            f"exact top-{_DRAFT_Q_KMAX}"
+        )
 
     def _maybe_quantize_draft_lm_head(self):
         """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
