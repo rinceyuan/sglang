@@ -1897,6 +1897,24 @@ class LogitsProcessor(nn.Module):
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         quant_method = getattr(lm_head, "quant_method", None)
+        draft_pre = getattr(lm_head, "draft_prescreen_codes", None)
+        if draft_pre is not None and embedding_bias is None:
+            from sglang.kernels.ops.gemm import lmhead_prescreen
+
+            if lmhead_prescreen.supports(hidden_states, lm_head.weight):
+                if out is not None and (
+                    out.shape != (hidden_states.shape[0], lm_head.weight.shape[0])
+                    or out.dtype != lm_head.weight.dtype
+                ):
+                    out = None
+                return lmhead_prescreen.topk_lm_head(
+                    hidden_states,
+                    lm_head.weight,
+                    draft_pre,
+                    lm_head.draft_prescreen_scales,
+                    top_k=lm_head.draft_prescreen_topk,
+                    out=out,
+                )
         if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
             # This is a LoRA-wrapped module, use its forward method
             logits = lm_head(hidden_states)
