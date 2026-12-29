@@ -2348,6 +2348,10 @@ class Envs:
     # Token budget of the encoded chat-segment cache, per tokenizer; one entry holds at
     # most an eighth. Full: about 260 MB with large entries, 1 GB with two-token ones.
     SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS = EnvInt(1 << 23)
+    # Exact per-segment token-id cache for segment-encoding tokenizers (Qwen4): long chat
+    # segments resent every agent turn are encoded once (srt/utils/segment_token_cache.py).
+    SGLANG_SEGMENT_TOKEN_CACHE = EnvBool(True)
+    SGLANG_SEGMENT_TOKEN_CACHE_MIN_CHARS = EnvInt(8192)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

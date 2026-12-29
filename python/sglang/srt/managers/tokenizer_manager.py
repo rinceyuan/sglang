@@ -295,6 +295,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
 )
 from sglang.srt.utils.flatten import is_prompt_column_name
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
+from sglang.srt.utils.segment_token_cache import install_segment_token_cache
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
     add_weight_versions_to_meta_info,
@@ -1037,6 +1038,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     revision=get_model().revision,
                     tokenizer_backend=get_serving().tokenizer_backend,
                 )
+
+        install_segment_token_cache(self.tokenizer)
 
         # Initialize async dynamic batch tokenizer if enabled (common for both multimodal and non-multimodal)
         if (
