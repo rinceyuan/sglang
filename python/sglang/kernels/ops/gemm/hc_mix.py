@@ -1,9 +1,10 @@
 """Fused HC low-rank mix for decode-size batches.
 
 One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chain.
-One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
-the last CTA to finish resets the barrier counters,
-so a captured CUDA graph replays with them in their initial state.
+At most one CTA per SM keeps every CTA resident, so the software grid barrier cannot
+deadlock. The down-projection accumulator is a persistent zeroed buffer; the last CTA
+to finish re-zeroes it and resets the barrier counters, so a captured CUDA graph
+replays with both in their initial state and no zeroing phase/barrier is needed.
 Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
 """
 
@@ -52,13 +53,6 @@ def _hc_mix_persistent_kernel(
     pid = tl.program_id(0)
     offs_m = tl.arange(0, ROWS)
     mask_m = offs_m < num_rows
-
-    zero_span = ROWS * LOWRANK
-    offs_z = tl.arange(0, 256)
-    for z0 in range(pid * 256, zero_span, num_ctas * 256):
-        idx = z0 + offs_z
-        tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
-    _grid_barrier(counters_ptr + 0, num_ctas)
 
     offs_k = tl.arange(0, BLOCK_K)
     offs_n = tl.arange(0, BLOCK_N)
@@ -137,12 +131,17 @@ def _hc_mix_persistent_kernel(
 
     ticket = tl.atomic_add(counters_ptr + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == num_ctas - 1:
-        tl.store(counters_ptr + 0, 0)
+        zero_span = ROWS * LOWRANK
+        offs_z = tl.arange(0, 256)
+        for z0 in range(0, zero_span, 256):
+            idx = z0 + offs_z
+            tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
         tl.store(counters_ptr + 1, 0)
         tl.store(counters_ptr + 2, 0)
 
 
 _counters_cache = {}
+_t_raw_cache = {}
 
 
 def _get_counters(device: torch.device) -> torch.Tensor:
@@ -150,6 +149,15 @@ def _get_counters(device: torch.device) -> torch.Tensor:
     if buf is None:
         buf = torch.zeros(3, dtype=torch.int32, device=device)
         _counters_cache[device] = buf
+    return buf
+
+
+def _get_t_raw(device: torch.device, rows_pad: int, lowrank: int) -> torch.Tensor:
+    key = (device, rows_pad, lowrank)
+    buf = _t_raw_cache.get(key)
+    if buf is None:
+        buf = torch.zeros((rows_pad, lowrank), dtype=torch.float32, device=device)
+        _t_raw_cache[key] = buf
     return buf
 
 
@@ -196,11 +204,13 @@ def fused_hc_mix(
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device
-    num_ctas = current_arch().num_sms
-    t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
+    block_j = 32
+    # Extra CTAs would idle in the up phase yet still pay for the grid barrier.
+    num_ctas = min(current_arch().num_sms, triton.cdiv(hs, block_j))
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:
         return out
+    t_raw = _get_t_raw(device, rows_pad, lowrank)
     _hc_mix_persistent_kernel[(num_ctas,)](
         hyper_input_normed,
         w_down,
@@ -216,9 +226,9 @@ def fused_hc_mix(
         1.0 / hc,
         ROWS=rows_pad,
         HC=hc,
-        BLOCK_N=32,
+        BLOCK_N=64,
         BLOCK_K=256,
-        BLOCK_J=32,
+        BLOCK_J=block_j,
         BLOCK_R=64,
         num_warps=8,
     )
