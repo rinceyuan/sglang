@@ -2689,6 +2689,44 @@ def _dump_target_hc(input_ids, hc_hidden_states, forward_batch) -> None:
         start += n
 
 
+# DFlash draft distillation capture (off unless SGLANG_DUMP_DFLASH_AUX=<dir>): same protocol as the HC dump,
+# but writes the DFLASH auxiliary target-layer states (the drafter's conditioning input) as "aux".
+_AUX_DUMP_DIR = os.environ.get("SGLANG_DUMP_DFLASH_AUX", "")
+_aux_dump_count = 0
+
+
+def _dump_target_aux(input_ids, aux_hidden_states, forward_batch) -> None:
+    global _aux_dump_count
+    from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
+
+    if forward_batch.forward_mode != ForwardMode.EXTEND:
+        return
+    if not os.path.exists(os.path.join(_AUX_DUMP_DIR, "ENABLE")):
+        return
+    if get_tensor_model_parallel_rank() != 0:
+        return
+    seq_lens = forward_batch.extend_seq_lens_cpu
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    if seq_lens is None or aux_hidden_states.shape[0] != sum(seq_lens):
+        return
+    ids_cpu = input_ids.cpu()
+    aux_cpu = aux_hidden_states.to(torch.bfloat16).cpu()
+    start = 0
+    for i, n in enumerate(seq_lens):
+        path = os.path.join(_AUX_DUMP_DIR, f"{_aux_dump_count:08d}.pt")
+        torch.save(
+            {
+                "ids": ids_cpu[start : start + n].clone(),
+                "aux": aux_cpu[start : start + n].clone(),
+                "prefix": int(prefix_lens[i]) if prefix_lens is not None else 0,
+            },
+            path + ".tmp",
+        )
+        os.replace(path + ".tmp", path)
+        _aux_dump_count += 1
+        start += n
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2762,6 +2800,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         hc_hidden_states = self.model.last_hc_hidden_states
         if _HC_DUMP_DIR and hc_hidden_states is not None:
             _dump_target_hc(input_ids, hc_hidden_states, forward_batch)
+        if (
+            _AUX_DUMP_DIR
+            and self.capture_aux_hidden_states
+            and isinstance(output, LogitsProcessorOutput)
+            and output.hidden_states is not None
+        ):
+            _dump_target_aux(input_ids, output.hidden_states, forward_batch)
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             if not self.capture_aux_hidden_states:
                 output.hidden_states = hc_hidden_states
