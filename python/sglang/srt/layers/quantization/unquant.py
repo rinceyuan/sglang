@@ -652,15 +652,15 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     ):
         _sm120_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
 
-    # The SM120 hyper-connection mix/boundary kernels also build for SM86 (their PDL
-    # is a no-op there and their 32-byte accesses split in two), so on SM86 they take
+    # The SM120 hyper-connection mix/boundary kernels also build for SM90 and SM86
+    # (their 32-byte accesses split in two; PDL is a no-op on SM86), so there they take
     # one request's rows too; the other SM120 single-request kernels stay SM120-only.
     _hc_qwen_request_rows = _sm120_qwen_request_rows
     if (
         not _hc_qwen_request_rows
         and backend.is_auto()
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability() == (8, 6)
+        and torch.cuda.get_device_capability() in ((9, 0), (8, 6))
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):

@@ -708,10 +708,11 @@ for _dtype in ("int8", "w4a8"):
     )
 del _dtype
 
-# The SM120 hyper-connection kernels also build and run on SM86 (no PDL there).
+# The SM120 hyper-connection kernels also build and run on SM90 and SM86 (no PDL there).
 _SM120_OR_SM86 = frozenset(
     {
         CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0)),
+        CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0)),
         CapabilityRequirement.cuda(min_sm=(8, 6), max_sm=(8, 6)),
     }
 )

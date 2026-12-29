@@ -20,9 +20,9 @@ register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
 pytestmark = pytest.mark.skipif(
     not (
         torch.cuda.is_available()
-        and torch.cuda.get_device_capability() in ((12, 0), (8, 6))
+        and torch.cuda.get_device_capability() in ((12, 0), (9, 0), (8, 6))
     ),
-    reason="SM120 or SM86 required",
+    reason="SM120, SM90 or SM86 required",
 )
 
 EPS = 1e-6
