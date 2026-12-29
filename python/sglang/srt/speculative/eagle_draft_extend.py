@@ -461,6 +461,12 @@ def _maybe_attach_draft_head_prescreen(
         and head.shape[1] % 128 == 0
     ):
         return
+    # The INT8 pre-screen pays off on bandwidth-starved SM8x (A6000: -0.25 ms/step), but on
+    # SM90 (H20) the Triton int8->bf16 dot is slower than the plain bf16 head GEMV it replaces:
+    # 156 us per draft step vs ~56 us; disabling it there gives +5-7% single-user decode.
+    if torch.cuda.get_device_capability(head.device) >= (9, 0):
+        logger.info("draft lm_head pre-screen skipped on SM90+ (slower than the bf16 head)")
+        return
     from sglang.kernels.ops.gemm.lmhead_prescreen import quantize
 
     lm_head.draft_prescreen_codes, lm_head.draft_prescreen_scales = quantize(head.data)
