@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from sglang.srt.speculative.eagle_worker_v2 import owned_hot_rows, rank_hot_slice
+from sglang.srt.speculative.eagle_draft_extend import owned_hot_rows, rank_hot_slice
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 

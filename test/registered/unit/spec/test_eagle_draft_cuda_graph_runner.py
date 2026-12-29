@@ -360,18 +360,19 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertIs(output[-1], pooled_probs)
 
     def test_rejection_sampling_params_are_read_from_the_slots(self):
-        """The graph reads each row's temperature, top_k and int64 seed from its
-        slot of the sampling table."""
+        """The graph reads each row's temperature, top_k, top_p and int64 seed from
+        its slot of the sampling table."""
         with patch.object(sp_pool, "num_watermark_fields", return_value=0):
             table = sp_pool.SamplingParamsTable(8, "cpu")
         floats = table.values.view(torch.float32)
         seeds = torch.tensor([7, 2**40 + 3], dtype=torch.int64).view(torch.int32)
-        for slot, temperature, top_k, (lo, hi) in (
-            (5, 0.7, 20, seeds[:2].tolist()),
-            (2, 0.9, 1, seeds[2:].tolist()),
+        for slot, temperature, top_k, top_p, (lo, hi) in (
+            (5, 0.7, 20, 0.95, seeds[:2].tolist()),
+            (2, 0.9, 1, 0.5, seeds[2:].tolist()),
         ):
             floats[table.TEMPERATURE, slot] = temperature
             table.values[table.TOP_K, slot] = top_k
+            floats[table.TOP_P, slot] = top_p
             table.values[table.SEED_LO, slot] = lo
             table.values[table.SEED_HI, slot] = hi
         runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
@@ -380,6 +381,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         )
         runner.temperatures = torch.ones((CAPTURE_BS, 1))
         runner.top_ks = torch.zeros((CAPTURE_BS,), dtype=torch.int32)
+        runner.top_ps = torch.ones((CAPTURE_BS,))
         runner.buffers = SimpleNamespace(
             sampling_seeds=torch.zeros((CAPTURE_BS,), dtype=torch.int64)
         )
@@ -388,6 +390,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
 
         torch.testing.assert_close(runner.temperatures[:2, 0], torch.tensor([0.7, 0.9]))
         self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
+        torch.testing.assert_close(runner.top_ps[:2], torch.tensor([0.95, 0.5]))
         self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
 
 
