@@ -1005,10 +1005,14 @@ def _sm120_pdl_gemv_eligible(
         return False
     if rows is None:
         rows = x.numel() // x.shape[-1]
-    # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
+    # SM120 MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
+    # On SM90 the router GEMM is ~6 us of a ~38 us MoE layer at verify sizes.
     return (
         rows <= max_rows
-        and not getattr(layer, "is_moe_router", False)
+        and not (
+            getattr(layer, "is_moe_router", False)
+            and (_sm120_qwen_request_rows or not envs.SGLANG_SM90_PDL_GEMV_ROUTER.get())
+        )
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()
         and not (x.requires_grad or weight.requires_grad)

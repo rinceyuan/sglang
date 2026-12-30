@@ -89,5 +89,22 @@ def test_dispatch_is_qwen_one_request_and_not_router(monkeypatch):
     assert not eligible(1)
 
 
+
+@torch.inference_mode()
+def test_sm90_dispatch_takes_router_unless_disabled(monkeypatch):
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.quantization import unquant
+
+    w = torch.randn((256, 2048), dtype=torch.bfloat16, device="cuda")
+    x = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda")
+    router = torch.nn.Module()
+    router.is_moe_router = True
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 0)
+    monkeypatch.setattr(unquant, "_sm90_pdl_gemv_rows", 4)
+    assert unquant._sm120_pdl_gemv_eligible(x, w, layer=router)
+    with envs.SGLANG_SM90_PDL_GEMV_ROUTER.override(False):
+        assert not unquant._sm120_pdl_gemv_eligible(x, w, layer=router)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -2358,6 +2358,8 @@ class Envs:
     # Qwen models outside deterministic inference; =1 / =0 forces it on / off.
     SGLANG_PREFILL_FP8_DENSE = EnvBool(False)
     SGLANG_PREFILL_FP8_DENSE_MIN_TOKENS = EnvInt(1024)
+    # SM90: route MoE router logits of one request's rows through the PDL GEMV too.
+    SGLANG_SM90_PDL_GEMV_ROUTER = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
