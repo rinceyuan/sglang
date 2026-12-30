@@ -2978,6 +2978,39 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
+        fa3_decode = (
+            _resolve_fa3_sparse_decode()
+            if envs.SGLANG_QSA_FA3_PACKED_DECODE.get()
+            else None
+        )
+        if (
+            fa3_decode is not None
+            and packed_k.dtype == torch.bfloat16
+            and q.dtype == torch.bfloat16
+            and q.shape[0] == batch
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            # Row r's packed rows start at cu_seqlens_k[r]: page size 1, consecutive slots.
+            page_table = self._get_fa3_page_table(batch, topk, q.device)
+            torch.add(
+                cu_seqlens_k[:batch, None],
+                self._fa3_page_columns(page_table.shape[1], q.device),
+                out=page_table,
+            )
+            num_kv_heads = packed_k.shape[1]
+            output = fa3_decode(
+                q=q.reshape(batch, 1, layer.tp_q_head_num, layer.head_dim),
+                k_cache=packed_k.view(-1, 1, num_kv_heads, packed_k.shape[2]),
+                v_cache=packed_v.view(-1, 1, num_kv_heads, packed_v.shape[2]),
+                page_table=page_table,
+                cache_seqlens=valid_counts,
+                softmax_scale=layer.scaling,
+                causal=False,
+                num_splits=1 if is_batch_invariant_mode_enabled() else 0,
+            )
+            return output.reshape(q.shape[0], -1)
+
         if _use_triton_packed_decode(q.device):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
@@ -3010,6 +3043,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             causal=True,
         )
         return output.reshape(q.shape[0], -1)
+
+    def _fa3_page_columns(self, width: int, device) -> torch.Tensor:
+        cache = self.__dict__.setdefault("_fa3_page_column_cache", {})
+        columns = cache.get(width)
+        if columns is None:
+            columns = torch.arange(width, dtype=torch.int32, device=device)[None, :]
+            # A tensor made under capture holds its values only once that graph replays.
+            if not torch.cuda.is_current_stream_capturing():
+                cache[width] = columns
+        return columns
 
     def _get_fa3_page_table(self, rows: int, topk: int, device) -> torch.Tensor:
         # The cached table covers the largest CUDA-graph batch, whose replays keep

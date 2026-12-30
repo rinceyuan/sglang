@@ -2363,6 +2363,9 @@ class Envs:
     # SM90: one request's decode/verify rows of a linear with a prefill block-FP8 copy run the
     # W8A16 PDL GEMV on that copy (half the weight bytes of BF16).
     SGLANG_SM90_FP8_DECODE_GEMV = EnvBool(True)
+    # QSA sparse decode over an FP8 KV pool: run FA3 paged decode on the packed bf16 K/V scratch
+    # instead of the varlen prefill kernel.
+    SGLANG_QSA_FA3_PACKED_DECODE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

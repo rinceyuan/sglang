@@ -258,6 +258,55 @@ def test_fa3_paged_graph_replay_matches_eager():
     torch.testing.assert_close(captured.view(q.shape), eager, rtol=0, atol=0)
 
 
+
+@pytest.mark.parametrize("fa3_packed", [True, False])
+def test_fp8_kv_packed_decode_matches_reference(fa3_packed):
+    """An FP8 pool takes the packed scratch; FA3 paged decode over it (or the varlen
+    kernel when disabled) must attend exactly each row's valid entries."""
+    from sglang.srt.environ import envs
+
+    k_pool, v_pool = _pool(seed=17, dtype=torch.float8_e4m3fn)
+    contexts = [7, 900, 2051, 5000, 33000]
+    req_to_token = _req_to_token(len(contexts) + 1, seed=18)
+    indices, seq_lens, row_req = _decode_rows(contexts, 4, seed=19)
+    gen = torch.Generator(device="cuda").manual_seed(20)
+    q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, generator=gen, device="cuda")
+    q = (q * 4).bfloat16()
+    with envs.SGLANG_QSA_FA3_PACKED_DECODE.override(fa3_packed):
+        out = _run(_make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req)
+    ref = _reference(
+        q, k_pool, v_pool, req_to_token, indices, seq_lens, row_req, HEAD_DIM**-0.5
+    )
+    _check(out, ref)
+
+
+def test_fp8_kv_packed_graph_replay_matches_eager():
+    k_pool, v_pool = _pool(seed=21, dtype=torch.float8_e4m3fn)
+    req_to_token = _req_to_token(9, seed=22)
+    indices, seq_lens, row_req = _decode_rows([1000] * 8, 4, seed=23)
+    q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, device="cuda").bfloat16()
+    rows = indices.shape[0]
+    backend = _make_backend(k_pool, v_pool, req_to_token, graph_rows=64)
+    metadata = _metadata(seq_lens, row_req, is_cuda_graph=True)
+    backend.forward_metadata = metadata
+    layer, batch = _layer(), SimpleNamespace(req_pool_indices=None)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = backend._forward_paged_attention(q, layer, batch, indices)
+
+    new_indices, new_seq_lens, new_row_req = _decode_rows(
+        [3, 2051, 600, 30000, 17, 1500, 2600, 900], 4, seed=24
+    )
+    indices.copy_(new_indices)
+    seq_lens.copy_(new_seq_lens)
+    row_req.copy_(new_row_req.flip(0))
+    q.copy_(torch.randn(rows, Q_HEADS, HEAD_DIM, device="cuda").bfloat16())
+    graph.replay()
+    torch.cuda.synchronize()
+    eager = _run(_make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req)
+    torch.testing.assert_close(captured.view(q.shape), eager, rtol=0, atol=0)
+
+
 def _spy_paths(monkeypatch):
     calls = {"fa3": 0, "packed": 0}
 
