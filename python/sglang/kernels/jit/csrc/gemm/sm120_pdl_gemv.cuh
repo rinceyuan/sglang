@@ -39,9 +39,10 @@ constexpr int kMaxRows = 16;
 
 using u32x8 = device::AlignedStorage<uint32_t, 8>;
 
-// One 32-byte load per lane. ld.global.v8.b32 needs PTX ISA 8.8 (CUDA 12.9);
-// older toolkits issue the same bytes as two 16-byte loads with the same qualifiers.
-#if CUDA_VERSION >= 12090
+// One 32-byte load per lane. ld.global.v8.b32 needs PTX ISA 8.8 (CUDA 12.9) and sm_100+;
+// older toolkits and pre-Blackwell targets issue the same bytes as two 16-byte loads
+// with the same qualifiers.
+#if CUDA_VERSION >= 12090 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #define SM120_PDL_GEMV_LOAD(QUAL, r, ptr)                                         \
   asm volatile("ld.global" QUAL ".v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];" \
                : "=r"(r.data[0]),                                                 \

@@ -240,6 +240,10 @@ _b12x_bf16_gemv = None
 # SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
 _sm120_qwen_request_rows = 0
 _hc_qwen_request_rows = 0
+# One request's rows for the PDL GEMV on SM90 Qwen (0 otherwise). It only beats cuBLAS
+# there for small projections, so it is limited to N, K <= _SM90_PDL_GEMV_MAX_DIM.
+_sm90_pdl_gemv_rows = 0
+_SM90_PDL_GEMV_MAX_DIM = 2048
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -527,7 +531,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
-    global _sm120_qwen_request_rows, _hc_qwen_request_rows
+    global _sm120_qwen_request_rows, _hc_qwen_request_rows, _sm90_pdl_gemv_rows
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -665,6 +669,16 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
         _hc_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
+
+    _sm90_pdl_gemv_rows = 0
+    if (
+        backend.is_auto()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and not get_exec().deterministic.enable_deterministic_inference
+        and any(arch.startswith("Qwen") for arch in model_architectures)
+    ):
+        _sm90_pdl_gemv_rows = get_spec().speculative_num_draft_tokens or 1
 
     _BF16_GEMM_BACKEND = backend
 
@@ -970,13 +984,22 @@ def _sm120_pdl_gemv_eligible(
     *,
     rows: Optional[int] = None,
 ) -> bool:
-    if _sm120_qwen_request_rows == 0:
+    if _sm120_qwen_request_rows:
+        max_rows = _sm120_qwen_request_rows
+    elif (
+        _sm90_pdl_gemv_rows
+        and weight.dim() == 2
+        and weight.shape[0] <= _SM90_PDL_GEMV_MAX_DIM
+        and weight.shape[1] <= _SM90_PDL_GEMV_MAX_DIM
+    ):
+        max_rows = _sm90_pdl_gemv_rows
+    else:
         return False
     if rows is None:
         rows = x.numel() // x.shape[-1]
     # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
     return (
-        rows <= _sm120_qwen_request_rows
+        rows <= max_rows
         and not getattr(layer, "is_moe_router", False)
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()

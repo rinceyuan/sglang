@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PDL-launched low-M BF16 GEMV for SM120 (M = 1..16, K in {512, 1024, 2048, 4096})."""
+"""PDL-launched low-M BF16 GEMV for SM120 and SM90 (M = 1..16, K in {512, 1024, 2048, 4096})."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def use_sm120_pdl_gemv(
         and weight.data_ptr() % 32 == 0
         and x.stride(-1) == 1
         and x.data_ptr() % 32 == 0
-        and current_arch().is_sm(12, 0)
+        and (current_arch().is_sm(12, 0) or current_arch().is_sm(9, 0))
     ):
         return False
     m = x.numel() // x.shape[-1]
