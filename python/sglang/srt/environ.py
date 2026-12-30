@@ -2360,6 +2360,9 @@ class Envs:
     SGLANG_PREFILL_FP8_DENSE_MIN_TOKENS = EnvInt(1024)
     # SM90: route MoE router logits of one request's rows through the PDL GEMV too.
     SGLANG_SM90_PDL_GEMV_ROUTER = EnvBool(True)
+    # SM90: one request's decode/verify rows of a linear with a prefill block-FP8 copy run the
+    # W8A16 PDL GEMV on that copy (half the weight bytes of BF16).
+    SGLANG_SM90_FP8_DECODE_GEMV = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

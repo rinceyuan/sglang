@@ -109,6 +109,7 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
+    decode_fp8_gemv_eligible,
 )
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -939,6 +940,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # Measured on cuBLAS above ~1k rows:
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
             and hidden_states.shape[0] <= 1024
+            # SM90 decode rows: the separate in_proj_qkvz runs its block-FP8 copy on the
+            # W8A16 PDL GEMV, faster than the merged BF16 GEMM.
+            and not decode_fp8_gemv_eligible(self.in_proj_qkvz, hidden_states)
         ):
             fused_out = bf16_gemm_dispatch(
                 hidden_states, self._fused_in_proj_weight, None

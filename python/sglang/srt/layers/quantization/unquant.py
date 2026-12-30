@@ -1275,6 +1275,45 @@ def _warm_prefill_fp8_deep_gemm(n: int, k: int) -> None:
         pass
 
 
+def _decode_fp8_gemv_eligible(
+    layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> bool:
+    """One request's rows on SM90 with a block-FP8 copy: the W8A16 PDL GEMV on that copy."""
+    copy = getattr(layer, "prefill_fp8_weight", None)
+    # N <= _SM90_PDL_GEMV_MAX_DIM already runs the BF16 PDL GEMV, whose weight reads overlap the
+    # previous kernel; the FP8 copy only pays off for the wider projections that run on cuBLAS.
+    if (
+        copy is None
+        or not _sm90_pdl_gemv_rows
+        or bias is not None
+        or layer.weight.shape[0] <= _SM90_PDL_GEMV_MAX_DIM
+    ):
+        return False
+    if (
+        x.dim() < 2
+        or x.numel() // x.shape[-1] > _sm90_pdl_gemv_rows
+        or torch.compiler.is_compiling()
+        or is_batch_invariant_mode_enabled()
+        or not envs.SGLANG_SM90_FP8_DECODE_GEMV.get()
+    ):
+        return False
+    from sglang.kernels.ops.gemm.sm90_fp8_pdl_gemv import use_sm90_fp8_pdl_gemv
+
+    return use_sm90_fp8_pdl_gemv(x, *copy)
+
+
+decode_fp8_gemv_eligible = _decode_fp8_gemv_eligible
+
+
+def _decode_fp8_gemv(
+    layer: torch.nn.Module, x: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    from sglang.kernels.ops.gemm.sm90_fp8_pdl_gemv import sm90_fp8_pdl_gemv
+
+    weight, scale = layer.prefill_fp8_weight
+    return sm90_fp8_pdl_gemv(x, weight, scale, out)
+
+
 def _prefill_fp8_eligible(layer: torch.nn.Module, x: torch.Tensor) -> bool:
     return (
         getattr(layer, "prefill_fp8_weight", None) is not None
@@ -1335,6 +1374,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
     ) -> torch.Tensor:
         if _prefill_fp8_eligible(layer, x):
             return _prefill_fp8_linear(layer, x, bias)
+        if _decode_fp8_gemv_eligible(layer, x, bias):
+            return _decode_fp8_gemv(layer, x)
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm
@@ -1444,7 +1485,11 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         returning ``addend`` itself; the other routes add separately,
         leaving it untouched. Callers must treat it as consumed either way.
         """
-        if _prefill_fp8_eligible(layer, x) or _bf16_small_m_ok(x, layer.weight, bias):
+        if (
+            _prefill_fp8_eligible(layer, x)
+            or _decode_fp8_gemv_eligible(layer, x, bias)
+            or _bf16_small_m_ok(x, layer.weight, bias)
+        ):
             return self.apply(layer, x, bias).add_(addend)
         if _can_accumulate_into_addend(
             weight=layer.weight, x=x, addend=addend, bias=bias
@@ -1462,6 +1507,11 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         """Run an inference-only BF16 linear into caller-owned storage."""
         if _prefill_fp8_eligible(layer, x):
             return output.copy_(_prefill_fp8_linear(layer, x, bias))
+        if _decode_fp8_gemv_eligible(layer, x, bias) and _sm12x_bf16_gemv_writes(
+            output, x, layer.weight, torch.bfloat16
+        ):
+            _decode_fp8_gemv(layer, x, out=output)
+            return output
         if (
             x.ndim == 2
             and output.dtype == torch.bfloat16
