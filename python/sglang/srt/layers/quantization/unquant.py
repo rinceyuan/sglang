@@ -244,6 +244,8 @@ _hc_qwen_request_rows = 0
 # there for small projections, so it is limited to N, K <= _SM90_PDL_GEMV_MAX_DIM.
 _sm90_pdl_gemv_rows = 0
 _SM90_PDL_GEMV_MAX_DIM = 2048
+# SGLANG_PREFILL_FP8_DENSE when unset: on for Qwen models (validated on Qwen4 / H20).
+_prefill_fp8_dense_default = False
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -532,6 +534,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
     global _sm120_qwen_request_rows, _hc_qwen_request_rows, _sm90_pdl_gemv_rows
+    global _prefill_fp8_dense_default
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -679,6 +682,11 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
         _sm90_pdl_gemv_rows = get_spec().speculative_num_draft_tokens or 1
+
+    _prefill_fp8_dense_default = bool(
+        not get_exec().deterministic.enable_deterministic_inference
+        and any(arch.startswith("Qwen") for arch in model_architectures)
+    )
 
     _BF16_GEMM_BACKEND = backend
 
@@ -1215,8 +1223,13 @@ _prefill_fp8_linear_fn = None
 def _make_prefill_fp8_weight(layer: torch.nn.Module):
     """Return (fp8 weight, fp32 [N/128, K/128] scales) for SGLANG_PREFILL_FP8_DENSE, else None."""
     weight = layer.weight.data
-    if not (
+    enabled = (
         envs.SGLANG_PREFILL_FP8_DENSE.get()
+        if envs.SGLANG_PREFILL_FP8_DENSE.is_set()
+        else _prefill_fp8_dense_default
+    )
+    if not (
+        enabled
         and type(weight) is torch.Tensor
         and weight.is_cuda
         and weight.dtype == torch.bfloat16

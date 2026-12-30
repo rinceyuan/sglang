@@ -67,3 +67,15 @@ def test_prefill_fp8_copy_skipped(enabled, kwargs):
     with envs.SGLANG_PREFILL_FP8_DENSE.override(enabled):
         UnquantizedLinearMethod().process_weights_after_loading(layer)
     assert layer.prefill_fp8_weight is None
+
+
+@pytest.mark.parametrize("qwen_default", [True, False])
+def test_prefill_fp8_unset_follows_the_model_default(monkeypatch, qwen_default):
+    from sglang.srt.layers.quantization import unquant
+
+    monkeypatch.delenv("SGLANG_PREFILL_FP8_DENSE", raising=False)
+    monkeypatch.setattr(unquant, "_prefill_fp8_dense_default", qwen_default)
+    assert not envs.SGLANG_PREFILL_FP8_DENSE.is_set()
+    layer = _layer()
+    UnquantizedLinearMethod().process_weights_after_loading(layer)
+    assert (layer.prefill_fp8_weight is not None) == qwen_default
