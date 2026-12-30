@@ -879,6 +879,31 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self._marlin_fast_path_ok = ok
         return ok
 
+    def _triton_fast_path_static_ok(self) -> bool:
+        """The Qwen decode fast paths (see marlin_fast_path) on the Triton fused MoE."""
+        ok = getattr(self, "_triton_fast_path_ok", None)
+        if ok is None:
+            from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+            quant_method = getattr(self.experts, "quant_method", None)
+            backend = (
+                quant_method.get_moe_runner_backend(self.experts)
+                if hasattr(quant_method, "get_moe_runner_backend")
+                else getattr(self.experts, "runner_backend", None)
+            )
+            ok = bool(
+                _is_cuda
+                and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                and not self.enable_shared_expert_fusion
+                and backend == MoeRunnerBackend.TRITON
+                and hasattr(quant_method, "get_triton_quant_info")
+            )
+            self._triton_fast_path_ok = ok
+        return ok
+
+    def _fast_path_static_ok(self) -> bool:
+        return self._marlin_fast_path_static_ok() or self._triton_fast_path_static_ok()
+
     def _fused_route_align_static_ok(self) -> bool:
         ok = getattr(self, "_fused_route_align_ok", None)
         if ok is None:
@@ -890,7 +915,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             cfg = self.topk.topk_config
             ok = bool(
                 envs.SGLANG_MOE_FUSED_ROUTE_ALIGN.get()
-                and self._marlin_fast_path_static_ok()
+                and self._fast_path_static_ok()
                 and cfg.scoring_func == "softmax"
                 and not cfg.use_grouped_topk
                 and cfg.custom_routing_function is None
@@ -941,7 +966,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if num_token_non_padded is not None or dispatch_info is not None:
             return None
         num_experts = self.experts.num_local_experts
-        block_size = marlin_moe_block_size_m(num_tokens, cfg.top_k, num_experts)
+        on_triton = not self._marlin_fast_path_static_ok()
+        if on_triton:
+            from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+                triton_moe_block_size_m,
+            )
+
+            block_size = triton_moe_block_size_m(
+                self.experts.quant_method.get_triton_quant_info(self.experts),
+                cfg.top_k,
+                num_tokens,
+                router_logits.dtype,
+            )
+        else:
+            block_size = marlin_moe_block_size_m(num_tokens, cfg.top_k, num_experts)
         topk_weights, topk_ids, sorted_ids, expert_ids, num_post = (
             route_align.moe_route_align_small(
                 router_logits,
@@ -949,7 +987,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 block_size,
                 scoring_func="softmax",
                 renormalize=cfg.renormalize,
-                write_inactive_prefix_count=True,
+                # The Triton fused MoE reads only the padded token count.
+                write_inactive_prefix_count=not on_triton,
             )
         )
         # Routed-experts capture and the EPLB recorder, as select_experts does.
@@ -1029,7 +1068,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and shared_output is not None
             and not _SGLANG_EXPERIMENTAL_LORA_OPTI
             and envs.SGLANG_MOE_FUSED_SHARED_COMBINE.get()
-            and self._marlin_fast_path_static_ok()
+            and self._fast_path_static_ok()
             and not is_in_tc_piecewise_cuda_graph()
             and hidden_states.dtype == torch.bfloat16
             and shared_output.dtype == torch.bfloat16

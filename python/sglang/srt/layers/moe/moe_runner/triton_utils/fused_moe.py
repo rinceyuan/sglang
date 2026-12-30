@@ -29,6 +29,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.moe import marlin_fast_path
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
     get_moe_padding_size,
@@ -525,6 +526,36 @@ def tuned_moe_configs_use_tma(w2: torch.Tensor) -> bool:
     return False
 
 
+def triton_moe_block_size_m(quant_info, topk: int, num_tokens: int, dtype) -> int:
+    """The moe_align block size (BLOCK_SIZE_M) ``_prepare_fused_moe_run`` picks for
+    ``num_tokens`` rows on these operands, for producers that align ahead of time."""
+    w1, w2 = quant_info.w13_weight, quant_info.w2_weight
+    padded_size = padding_size
+    if (
+        not (quant_info.use_fp8_w8a8 or quant_info.use_int8_w8a8)
+        or quant_info.block_shape is not None
+        or _use_aiter
+    ):
+        padded_size = 0
+    config = try_get_optimal_moe_config(
+        w1.shape,
+        (w2.shape[0], w2.shape[1], w2.shape[2] - padded_size),
+        topk,
+        get_config_dtype_str(
+            use_fp8_w8a8=quant_info.use_fp8_w8a8,
+            use_int8_w8a8=quant_info.use_int8_w8a8,
+            use_int8_w8a16=quant_info.use_int8_w8a16,
+            use_int4_w4a16=quant_info.use_int4_w4a16,
+            dtype=dtype,
+        ),
+        num_tokens,
+        block_shape=quant_info.block_shape,
+        per_channel_quant=quant_info.per_channel_quant,
+        return_down_config=True,
+    )[0]
+    return config["BLOCK_SIZE_M"]
+
+
 def _prepare_fused_moe_run(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -606,9 +637,20 @@ def _prepare_fused_moe_run(
             "Down MoE TMA is enabled (USE_TMA=true in the down-projection config)."
         )
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, config["BLOCK_SIZE_M"], E
+    # A Qwen MoE block's fused router + align launch (SGLANG_MOE_FUSED_ROUTE_ALIGN).
+    precomputed = (
+        marlin_fast_path.take_align(topk_ids, config["BLOCK_SIZE_M"], E)
+        if paged_expert_info is None
+        else None
     )
+    if precomputed is not None:
+        sorted_token_ids = precomputed.sorted_token_ids
+        expert_ids = precomputed.expert_ids
+        num_tokens_post_padded = precomputed.num_tokens_post_padded
+    else:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, config["BLOCK_SIZE_M"], E
+        )
 
     return (
         config,
@@ -1197,6 +1239,30 @@ def moe_combine_topk(
 
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
+
+    # A Qwen MoE block's sigmoid-gated shared-expert add (SGLANG_MOE_FUSED_SHARED_COMBINE),
+    # folded into the top-k sum.
+    combine = (
+        marlin_fast_path.take_combine(out_hidden_states)
+        if _is_cuda
+        and not no_combine
+        and not use_fused_moe_sum_all_reduce
+        and intermediate_cache3.dtype == torch.bfloat16
+        else None
+    )
+    if combine is not None:
+        from sglang.kernels.ops.moe.moe_sum_shared_gate import moe_sum_shared_gate
+
+        if combine.ready is not None:
+            torch.cuda.current_stream().wait_event(combine.ready)
+        moe_sum_shared_gate(
+            intermediate_cache3,
+            combine.shared_output,
+            combine.gate,
+            out_hidden_states,
+            routed_scaling_factor,
+        )
+        return out_hidden_states
 
     if no_combine:
         pass
