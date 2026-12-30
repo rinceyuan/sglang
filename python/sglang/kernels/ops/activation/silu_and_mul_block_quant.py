@@ -1,4 +1,4 @@
-"""Fused SwiGLU and blockwise FP8 quantization for MoE down projections with 128 < K < 256.
+"""Fused SwiGLU and blockwise FP8 quantization for MoE down projections with 128 < K <= 256.
 
 input:   [M, 2 * K] BF16/FP16, gate followed by up
 output:  [M, K] FP8, keeping the logical width
@@ -102,7 +102,7 @@ def silu_and_mul_block_quant_two_group(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fuse native SwiGLU with dynamic block-FP8 quantization.
 
-    Only covers two quantization groups (128 < K < 256 with group size 128).
+    Only covers two quantization groups (128 < K <= 256 with group size 128).
     Set ``num_routed_experts`` with ``expert_ids`` when routed and fused
     shared experts use distinct clamp limits.
     """
@@ -119,9 +119,9 @@ def silu_and_mul_block_quant_two_group(
     )
 
     output_k = x.shape[-1] // 2
-    assert group_size < output_k < 2 * group_size, (
-        "the optimized kernel requires exactly two quantization groups with a "
-        f"partial final group, got K={output_k}, group_size={group_size}"
+    assert group_size < output_k <= 2 * group_size, (
+        "the optimized kernel requires exactly two quantization groups, "
+        f"got K={output_k}, group_size={group_size}"
     )
     assert output_k % _ROW_ALIGNMENT == 0, (
         f"K must be {_ROW_ALIGNMENT}-element aligned, got {output_k}"

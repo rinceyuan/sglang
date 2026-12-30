@@ -907,7 +907,7 @@ def _fused_moe_kernel_sequence(
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
-        and 128 < N // 2 < 256
+        and 128 < N // 2 <= 256
         and (N // 2) % 16 == 0
     )
     if not fuse_swiglu_interleaved:
