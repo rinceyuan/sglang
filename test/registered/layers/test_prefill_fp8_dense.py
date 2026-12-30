@@ -79,3 +79,26 @@ def test_prefill_fp8_unset_follows_the_model_default(monkeypatch, qwen_default):
     layer = _layer()
     UnquantizedLinearMethod().process_weights_after_loading(layer)
     assert (layer.prefill_fp8_weight is not None) == qwen_default
+
+
+@pytest.mark.parametrize("jit_deep_gemm", [True, False])
+def test_prefill_fp8_copy_warms_deep_gemm_shape(monkeypatch, jit_deep_gemm):
+    # The copy first runs inside prefill graph capture, where a first-seen DeepGEMM shape faults.
+    from contextlib import nullcontext
+
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+
+    calls = []
+
+    def hook(m, n, k, num_groups, kernel_type):
+        calls.append((n, k, num_groups, kernel_type))
+        return nullcontext()
+
+    monkeypatch.setattr(deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", jit_deep_gemm)
+    monkeypatch.setattr(compile_utils, "deep_gemm_execution_hook", hook)
+    layer = _layer()
+    with envs.SGLANG_PREFILL_FP8_DENSE.override(True):
+        UnquantizedLinearMethod().process_weights_after_loading(layer)
+    expected = [(1024, 2048, 1, compile_utils.DeepGemmKernelType.GEMM_NT_F8F8BF16)]
+    assert calls == (expected if jit_deep_gemm else [])

@@ -1252,7 +1252,23 @@ def _make_prefill_fp8_weight(layer: torch.nn.Module):
     blocks = weight.float().view(n // 128, 128, k // 128, 128)
     scale = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-12) / 448.0
     fp8 = (blocks / scale).to(torch.float8_e4m3fn).view(n, k)
+    _warm_prefill_fp8_deep_gemm(n, k)
     return fp8, scale.view(n // 128, k // 128).contiguous()
+
+
+def _warm_prefill_fp8_deep_gemm(n: int, k: int) -> None:
+    # The copies first run at >= MIN_TOKENS rows, i.e. inside prefill CUDA graph capture, where
+    # DeepGEMM's compile-all-Ms warmup (allocates, empties the cache) faults; compile the shape now.
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or torch.cuda.is_current_stream_capturing():
+        return
+    from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+
+    with compile_utils.deep_gemm_execution_hook(
+        1, n, k, 1, compile_utils.DeepGemmKernelType.GEMM_NT_F8F8BF16
+    ):
+        pass
 
 
 def _prefill_fp8_eligible(layer: torch.nn.Module, x: torch.Tensor) -> bool:
