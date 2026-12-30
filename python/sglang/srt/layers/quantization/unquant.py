@@ -1209,6 +1209,57 @@ class UnquantizedEmbeddingMethod(_UnquantizedWeightMixin, QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
+_prefill_fp8_linear_fn = None
+
+
+def _make_prefill_fp8_weight(layer: torch.nn.Module):
+    """Return (fp8 weight, fp32 [N/128, K/128] scales) for SGLANG_PREFILL_FP8_DENSE, else None."""
+    weight = layer.weight.data
+    if not (
+        envs.SGLANG_PREFILL_FP8_DENSE.get()
+        and type(weight) is torch.Tensor
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and weight.shape[0] % 128 == 0
+        and weight.shape[1] % 128 == 0
+        and torch.cuda.get_device_capability(weight.device) == (9, 0)
+        and not getattr(layer, "is_moe_router", False)
+        and "visual" not in getattr(layer, "prefix", "")
+    ):
+        return None
+    global _prefill_fp8_linear_fn
+    if _prefill_fp8_linear_fn is None:
+        from sglang.srt.layers.quantization.fp8_utils import (
+            dispatch_w8a8_block_fp8_linear,
+        )
+
+        _prefill_fp8_linear_fn = dispatch_w8a8_block_fp8_linear([128, 128])
+    n, k = weight.shape
+    blocks = weight.float().view(n // 128, 128, k // 128, 128)
+    scale = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-12) / 448.0
+    fp8 = (blocks / scale).to(torch.float8_e4m3fn).view(n, k)
+    return fp8, scale.view(n // 128, k // 128).contiguous()
+
+
+def _prefill_fp8_eligible(layer: torch.nn.Module, x: torch.Tensor) -> bool:
+    return (
+        getattr(layer, "prefill_fp8_weight", None) is not None
+        and x.dim() >= 2
+        and x.dtype == torch.bfloat16
+        and x.numel() >= x.shape[-1] * envs.SGLANG_PREFILL_FP8_DENSE_MIN_TOKENS.get()
+        and not torch.compiler.is_compiling()
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
+def _prefill_fp8_linear(
+    layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
+) -> torch.Tensor:
+    weight, scale = layer.prefill_fp8_weight
+    return _prefill_fp8_linear_fn(x, weight, [128, 128], scale, None, bias)
+
+
 class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
     """Linear method without quantization."""
 
@@ -1240,6 +1291,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        # Remade on every weight load, from the loaded values.
+        layer.prefill_fp8_weight = _make_prefill_fp8_weight(layer)
 
     def apply(
         self,
@@ -1247,6 +1300,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if _prefill_fp8_eligible(layer, x):
+            return _prefill_fp8_linear(layer, x, bias)
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm
@@ -1356,7 +1411,7 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         returning ``addend`` itself; the other routes add separately,
         leaving it untouched. Callers must treat it as consumed either way.
         """
-        if _bf16_small_m_ok(x, layer.weight, bias):
+        if _prefill_fp8_eligible(layer, x) or _bf16_small_m_ok(x, layer.weight, bias):
             return self.apply(layer, x, bias).add_(addend)
         if _can_accumulate_into_addend(
             weight=layer.weight, x=x, addend=addend, bias=bias
@@ -1372,6 +1427,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if _prefill_fp8_eligible(layer, x):
+            return output.copy_(_prefill_fp8_linear(layer, x, bias))
         if (
             x.ndim == 2
             and output.dtype == torch.bfloat16

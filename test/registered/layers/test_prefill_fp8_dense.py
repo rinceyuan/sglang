@@ -1,0 +1,69 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    _prefill_fp8_eligible,
+)
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+
+# A marker, not pytest.skip(): the suite runs this file as a script.
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)),
+    reason="SM90 required",
+)
+
+
+def _layer(n=1024, k=2048, prefix="model.layers.0.self_attn.o_proj", router=False):
+    layer = torch.nn.Module()
+    weight = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    layer.prefix = prefix
+    if router:
+        layer.is_moe_router = True
+    return layer
+
+
+@torch.inference_mode()
+def test_prefill_rows_use_block_fp8_copy():
+    torch.manual_seed(0)
+    layer = _layer()
+    method = UnquantizedLinearMethod()
+    with envs.SGLANG_PREFILL_FP8_DENSE.override(True):
+        method.process_weights_after_loading(layer)
+    fp8, scale = layer.prefill_fp8_weight
+    assert fp8.dtype == torch.float8_e4m3fn and scale.shape == (
+        1024 // 128,
+        2048 // 128,
+    )
+
+    x = torch.randn(2048, 2048, device="cuda").bfloat16()
+    assert _prefill_fp8_eligible(layer, x)
+    out = method.apply(layer, x)
+    ref = F.linear(x.float(), layer.weight.float())
+    rel = ((out.float() - ref).norm() / ref.norm()).item()
+    assert 0 < rel < 0.06
+
+    small = torch.randn(4, 2048, device="cuda").bfloat16()
+    with envs.SGLANG_PREFILL_FP8_DENSE_MIN_TOKENS.override(1024):
+        assert not _prefill_fp8_eligible(layer, small)
+
+
+@pytest.mark.parametrize(
+    "enabled,kwargs",
+    [
+        (False, {}),
+        (True, {"router": True}),
+        (True, {"prefix": "visual.blocks.0.attn.qkv"}),
+        (True, {"n": 1000}),
+    ],
+)
+def test_prefill_fp8_copy_skipped(enabled, kwargs):
+    layer = _layer(**kwargs)
+    with envs.SGLANG_PREFILL_FP8_DENSE.override(enabled):
+        UnquantizedLinearMethod().process_weights_after_loading(layer)
+    assert layer.prefill_fp8_weight is None

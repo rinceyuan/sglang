@@ -2352,6 +2352,11 @@ class Envs:
     # segments resent every agent turn are encoded once (srt/utils/segment_token_cache.py).
     SGLANG_SEGMENT_TOKEN_CACHE = EnvBool(True)
     SGLANG_SEGMENT_TOKEN_CACHE_MIN_CHARS = EnvInt(8192)
+    # SM90: run BF16 dense linears (not MoE routers or the vision tower) of at least
+    # SGLANG_PREFILL_FP8_DENSE_MIN_TOKENS rows on a 128x128 block-FP8 copy of the weight,
+    # activations quantized per 1x128 group. Decode-sized calls keep BF16.
+    SGLANG_PREFILL_FP8_DENSE = EnvBool(False)
+    SGLANG_PREFILL_FP8_DENSE_MIN_TOKENS = EnvInt(1024)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
