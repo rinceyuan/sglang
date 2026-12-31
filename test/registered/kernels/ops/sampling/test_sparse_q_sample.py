@@ -92,3 +92,37 @@ def test_draft_proposal_unchanged(monkeypatch):
     torch.testing.assert_close(packed, ref_packed, rtol=2e-6, atol=1e-9)
     assert torch.equal(x, ref_x)
     torch.testing.assert_close(q_x, ref_q_x, rtol=2e-6, atol=1e-9)
+
+
+def test_graphed_wrapper_runs_the_fused_proposal_directly():
+    """The fused proposal skips the per-shape graph (its input copies and output clones cost more)."""
+    from sglang.srt.speculative import spec_utils
+
+    rows = 2
+    logits = torch.randn(rows, 4096, device="cuda")
+    temperatures = torch.ones(rows, 1, device="cuda")
+    ks = torch.full((rows,), 20, dtype=torch.int32, device="cuda")
+    spec_utils._SPARSE_Q_GRAPHS.clear()
+    for _ in range(4):
+        torch.manual_seed(5)
+        packed, q_x, x = spec_utils._sample_sparse_draft_q_graphed(
+            logits,
+            temperatures,
+            ks,
+            None,
+            sampling_seeds=None,
+            positions=None,
+            draft_step=0,
+        )
+    assert not spec_utils._SPARSE_Q_GRAPHS
+    torch.manual_seed(5)
+    ref = spec_utils._sample_sparse_draft_q(
+        logits,
+        temperatures,
+        ks,
+        None,
+        sampling_seeds=None,
+        positions=None,
+        draft_step=0,
+    )
+    assert torch.equal(packed, ref[0]) and torch.equal(x, ref[2])

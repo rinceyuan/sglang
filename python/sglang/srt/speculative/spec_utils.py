@@ -291,6 +291,20 @@ def _truncate_draft_q(
     return torch.zeros_like(probs).scatter_(1, i, v)
 
 
+def _use_fused_sparse_q(logits, temperatures, top_ks, top_ps, sampling_seeds) -> bool:
+    """Whether _sample_sparse_draft_q takes the fused sparse_q_sample proposal."""
+    if not (
+        logits.is_cuda
+        and sampling_seeds is None
+        and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+    ):
+        return False
+    from sglang.kernels.ops.sampling.sparse_q_sample import can_sparse_q_sample
+
+    kmax = min(_DRAFT_Q_KMAX, logits.shape[-1])
+    return can_sparse_q_sample(logits, kmax, temperatures.float(), top_ks, top_ps)
+
+
 def _sample_sparse_draft_q(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
@@ -306,20 +320,13 @@ def _sample_sparse_draft_q(
     fp32, q(X), X). Ids < 2^24 are exact in fp32."""
     kmax = min(_DRAFT_Q_KMAX, logits.shape[-1])
     noise = None
-    if (
-        logits.is_cuda
-        and sampling_seeds is None
-        and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
-    ):
-        from sglang.kernels.ops.sampling.sparse_q_sample import can_sparse_q_sample
-
-        temperatures = temperatures.float()
-        if can_sparse_q_sample(logits, kmax, temperatures, top_ks, top_ps):
-            # fast_sample's Exp(1) draws (same shape, same RNG stream position), taken
-            # ahead of the top-k so the fused proposal follows it without a gap.
-            noise = torch.empty(
-                (logits.shape[0], kmax), dtype=torch.float32, device=logits.device
-            ).exponential_(1.0)
+    temperatures = temperatures.float()
+    if _use_fused_sparse_q(logits, temperatures, top_ks, top_ps, sampling_seeds):
+        # fast_sample's Exp(1) draws (same shape, same RNG stream position), taken
+        # ahead of the top-k so the fused proposal follows it without a gap.
+        noise = torch.empty(
+            (logits.shape[0], kmax), dtype=torch.float32, device=logits.device
+        ).exponential_(1.0)
     if logits.is_cuda:
         from sglang.kernels.ops.sampling.small_row_topk import (
             can_small_row_topk,
@@ -393,7 +400,13 @@ def _sample_sparse_draft_q_graphed(
         lg, t, k, p, sampling_seeds=s, positions=pos, draft_step=draft_step
     )
     args = (logits, temperatures, top_ks, top_ps, sampling_seeds, positions)
-    if not logits.is_cuda or torch.cuda.is_current_stream_capturing():
+    if (
+        not logits.is_cuda
+        or torch.cuda.is_current_stream_capturing()
+        # The fused proposal is four launches: less GPU time than the replay's input
+        # copies and output clones (H20, 1 row: 19.3 vs 33.8 us).
+        or _use_fused_sparse_q(logits, temperatures, top_ks, top_ps, sampling_seeds)
+    ):
         return direct(*args)
     key = (draft_step, logits.device) + tuple(
         None if a is None else (tuple(a.shape), a.dtype, tuple(a.stride()))

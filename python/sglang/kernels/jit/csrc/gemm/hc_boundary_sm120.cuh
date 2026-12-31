@@ -405,8 +405,13 @@ inline void launch_boundary_tile(BoundaryOperands const& o) {
           o.rows);
 }
 
-// Measured on RTX PRO 6000: the tile path is faster from 2 rows (4 rows 9.3 vs 13.1 us).
-constexpr int kTileMinRows = 2;
+// Rows from which the tile path beats the fused low-M kernels. RTX PRO 6000: from 2
+// (4 rows 9.3 vs 13.1 us). H20 (SM90): from 1 (1 row 11.9 vs 13.9 us; outputs identical).
+inline int tile_min_rows(DLDevice device) {
+  int major = 0;
+  host::RuntimeDeviceCheck(::cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device.device_id));
+  return major == 9 ? 1 : 2;
+}
 
 template <bool COMBINE>
 inline void dispatch_boundary_tile(BoundaryOperands const& o) {
@@ -519,7 +524,7 @@ inline void hc_boundary(
       m,
       x.device(),
   };
-  if (m >= kTileMinRows) {
+  if (m >= tile_min_rows(o.device)) {
     combine ? dispatch_boundary_tile<true>(o) : dispatch_boundary_tile<false>(o);
   } else if (combine) {
     dispatch_boundary<true>(m, o);
