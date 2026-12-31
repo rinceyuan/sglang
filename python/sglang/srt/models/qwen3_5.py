@@ -1069,12 +1069,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
             # HIP Triton conv1d, fused_qkv_split_gdn_prefill, fused_gdn_gating,
             # and 3D-Z rms_norm_gated already honor these strides.
-            # Speculative extend/verify still unpacks.
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
+            # The strided views feed prefill GDN; DP-relabeled decode rows run
+            # the decode kernels, so pick the layout from the logical mode.
+            # CUDA target verify takes them too (the verify Conv1D and the
+            # ReplaySSM recurrence read row strides, its fallbacks repack b/a),
+            # which saves the unpack copy; speculative extend still unpacks.
             use_strided_prefill_z = (
                 _is_cuda or _is_hip
             ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            use_strided_prefill_z = use_strided_prefill_z or (
+                _is_cuda and forward_batch.forward_mode.is_target_verify()
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z

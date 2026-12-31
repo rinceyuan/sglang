@@ -140,6 +140,50 @@ class TestGdnPrefillLayout(CustomTestCase):
         torch.testing.assert_close(b, ba[:, : self.NUM_V_HEADS], rtol=0, atol=0)
         torch.testing.assert_close(a, ba[:, self.NUM_V_HEADS :], rtol=0, atol=0)
 
+    @unittest.skipIf(not is_cuda(), "the CUDA target verify takes projection views")
+    def test_verify_conv_update_takes_projection_view(self):
+        from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
+
+        torch.manual_seed(0)
+        batch, draft, width, lines = 3, 4, 4, 6
+        qk = self.NUM_QK_HEADS * self.HEAD_DIM
+        v = self.NUM_V_HEADS * self.HEAD_DIM
+        dim = 2 * qk + v
+        qkvz = torch.randn(batch * draft, dim + v, device="cuda", dtype=torch.bfloat16)
+        ba = torch.randn(
+            batch * draft, 2 * self.NUM_V_HEADS, device="cuda", dtype=torch.bfloat16
+        )
+        view, _, _, _ = qwen3_5_gdn_prefill_projection_views(
+            qkvz, ba, self.NUM_QK_HEADS, self.NUM_V_HEADS, self.HEAD_DIM, self.HEAD_DIM
+        )
+        weight = torch.randn(dim, width, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(dim, device="cuda", dtype=torch.bfloat16)
+        conv0 = torch.randn(lines, width - 1, dim, device="cuda", dtype=torch.bfloat16)
+        indices = torch.tensor([4, 0, 2], device="cuda", dtype=torch.int32)
+
+        def run(mixed_qkv):
+            conv = conv0.clone()
+            window = torch.zeros(
+                lines, draft, width - 1, dim, device="cuda", dtype=torch.bfloat16
+            )
+            x = mixed_qkv.view(batch, draft, -1).transpose(1, 2)
+            out = causal_conv1d_update(
+                x,
+                conv.transpose(-1, -2),
+                weight,
+                bias,
+                "silu",
+                conv_state_indices=indices,
+                intermediate_conv_window=window.transpose(-1, -2),
+                intermediate_state_indices=torch.arange(
+                    batch, device="cuda", dtype=torch.int32
+                ),
+            )
+            return out.transpose(1, 2).reshape(batch * draft, dim), conv, window
+
+        for got, want in zip(run(view), run(view.contiguous())):
+            self.assertTrue(torch.equal(got, want))
+
     def test_qkv_prepare_preserves_dtype_and_matches_materialized_path(self):
         for dtype in (torch.bfloat16, torch.float16):
             with self.subTest(dtype=dtype):

@@ -1985,6 +1985,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.
             if use_replayssm_fold:
+                # b / a may be strided projection views (the CUDA verify unpack).
+                a, b = a.contiguous(), b.contiguous()
                 core_attn_out = self._replayssm_fold_target_verify(
                     layer=layer,
                     query=query,
@@ -2037,6 +2039,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "recurrent target_verify fallback requires intermediate_ssm, "
                     "which is not allocated under --enable-linear-replayssm-spec"
                 )
+                a, b = a.contiguous(), b.contiguous()
                 core_attn_out = self.kernel_dispatcher.target_verify(
                     A_log=layer.A_log,
                     dt_bias=layer.dt_bias,
