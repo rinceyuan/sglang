@@ -45,6 +45,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import mul_rn_f32
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported
@@ -200,7 +201,13 @@ def gdn_replayssm_spec_circular_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    USE_GDC: tl.constexpr = False,
 ):
+    if USE_GDC:
+        # Release the next launch (the gated norm, whose early trigger releases out_proj) so it
+        # streams its weights during this kernel; dependents still wait for this grid to finish.
+        tl.extra.cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
     i_hv = tl.program_id(2)
@@ -1324,6 +1331,8 @@ def _launch_gdn_spec(
     beta_buf = beta_cache if beta_cache is not None else g_cache
 
     grid = (triton.cdiv(V, BV), B, HV)
+    # The verify output feeds the gated norm and out_proj; the flush kernels stay plain.
+    use_pdl = not is_flush_kernel and q.is_cuda and is_arch_support_pdl()
     gdn_replayssm_spec_circular_kernel[grid](
         q,
         k,
@@ -1388,6 +1397,7 @@ def _launch_gdn_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        **({"USE_GDC": True, "launch_pdl": True} if use_pdl else {}),
     )
 
 

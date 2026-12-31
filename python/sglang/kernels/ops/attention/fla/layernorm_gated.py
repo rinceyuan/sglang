@@ -140,6 +140,9 @@ def _layer_norm_fwd_1pass_kernel(
     STORE_STATS: tl.constexpr = True,
 ):
     if USE_GDC:
+        # Trigger first: the next projection streams its weights during this kernel (its own
+        # wait still fences on this grid's completion).
+        tl.extra.cuda.gdc_launch_dependents()
         tl.extra.cuda.gdc_wait()
 
     # Map the program id to the starting row of X and Y it should compute.
@@ -242,9 +245,6 @@ def _layer_norm_fwd_1pass_kernel(
     else:
         # Write output
         tl.store(Y_base, y, mask=mask)
-
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
 
 
 @lru_cache
