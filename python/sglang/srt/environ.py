@@ -2366,6 +2366,9 @@ class Envs:
     # QSA sparse decode over an FP8 KV pool: run FA3 paged decode on the packed bf16 K/V scratch
     # instead of the varlen prefill kernel.
     SGLANG_QSA_FA3_PACKED_DECODE = EnvBool(True)
+    # SM90: block-FP8 MoE of at most 8 routed tokens (H 2048, I 256) as one persistent wgmma launch
+    # (x quant, gate-up, SwiGLU + quant, down) instead of the Triton kernel sequence.
+    SGLANG_SM90_SMALL_M_FP8_MOE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

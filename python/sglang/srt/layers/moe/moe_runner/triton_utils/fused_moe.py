@@ -25,6 +25,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     support_tensor_descriptor,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -1414,6 +1415,55 @@ def fused_experts_impl(
     assert w1.is_contiguous(), "Expert weights1 must be contiguous"
     assert w2.is_contiguous(), "Expert weights2 must be contiguous"
     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
+
+    # SM90, a few routed tokens: one persistent launch for the x quant, gate-up, SwiGLU + quant and
+    # down GEMMs (SGLANG_SM90_SMALL_M_FP8_MOE); the top-k combine below is unchanged.
+    if (
+        use_fp8_w8a8
+        and block_shape is not None
+        and list(block_shape) == [128, 128]
+        and (w2_block_shape is None or list(w2_block_shape) == [128, 128])
+        and not (inplace or no_combine or defer_sum or no_combine_keep_router_weight)
+        and activation == "silu"
+        and is_gated
+        and b1 is None
+        and b2 is None
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and swiglu_limit is None
+        and a1_q is None
+        and a1_scale is None
+        and a2_scale is None
+        and not apply_router_weight_on_input
+        and not fuse_swiglu_interleaved
+        and not per_channel_quant
+        and paged_expert_info is None
+        and not is_batch_invariant_mode_enabled()
+        and not get_exec().moe.enable_fused_moe_sum_all_reduce
+        and envs.SGLANG_SM90_SMALL_M_FP8_MOE.get()
+    ):
+        from sglang.kernels.ops.moe.sm90_small_m_fp8_moe import (
+            sm90_small_m_fp8_moe,
+            use_sm90_small_m_fp8_moe,
+        )
+
+        if use_sm90_small_m_fp8_moe(
+            hidden_states, w1, w2, w1_scale, w2_scale, topk_ids, topk_weights
+        ):
+            pairs = sm90_small_m_fp8_moe(
+                hidden_states, w1, w2, w1_scale, w2_scale, topk_ids, topk_weights
+            )
+            with use_symmetric_memory(
+                get_parallel().tp_group, disabled=not is_allocation_symmetric()
+            ):
+                out_hidden_states = torch.empty_like(hidden_states)
+            return moe_combine_topk(
+                intermediate_cache3=pairs.view(
+                    hidden_states.shape[0], topk_ids.shape[1], w2.shape[1]
+                ),
+                out_hidden_states=out_hidden_states,
+                routed_scaling_factor=routed_scaling_factor,
+            )
 
     (
         config,
