@@ -5,6 +5,10 @@ from typing import Any
 
 import torch
 
+from sglang.kernels.ops.sampling.small_row_topk import (
+    can_small_row_topk,
+    small_row_topk,
+)
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
 )
@@ -151,12 +155,16 @@ def _build_sparse_target_support_tensors(
     # Runs outside torch.compile: Dynamo cannot trace FlashInfer's stream-keyed
     # scratch-buffer lookup, which calls torch._C._cuda_getCurrentRawStream since 0.7.4.
     logits = next_token_logits.contiguous()
-    topk_logits, topk_ids = _flashinfer_top_k(
-        logits,
-        max_top_k,
-        sorted=True,
-        deterministic=False,
-    )
+    if can_small_row_topk(logits, max_top_k):
+        # A few verify rows: split each row over the GPU instead of one CTA per row.
+        topk_logits, topk_ids = small_row_topk(logits, max_top_k)
+    else:
+        topk_logits, topk_ids = _flashinfer_top_k(
+            logits,
+            max_top_k,
+            sorted=True,
+            deterministic=False,
+        )
     adjusted_top_ps = None
     if top_ps is not None and _FUSED_TOP_P_MASS:
         adjusted_top_ps = top_p_for_top_k_support(

@@ -306,11 +306,20 @@ def _sample_sparse_draft_q(
     fp32, q(X), X). Ids < 2^24 are exact in fp32."""
     kmax = min(_DRAFT_Q_KMAX, logits.shape[-1])
     if logits.is_cuda:
-        from flashinfer import top_k as _flashinfer_top_k
-
-        v, i = _flashinfer_top_k(
-            logits.contiguous(), kmax, sorted=True, deterministic=False
+        from sglang.kernels.ops.sampling.small_row_topk import (
+            can_small_row_topk,
+            small_row_topk,
         )
+
+        if can_small_row_topk(logits, kmax):
+            # A few rows: split each row over the GPU (~13 vs ~42 us at 64K columns).
+            v, i = small_row_topk(logits, kmax)
+        else:
+            from flashinfer import top_k as _flashinfer_top_k
+
+            v, i = _flashinfer_top_k(
+                logits.contiguous(), kmax, sorted=True, deterministic=False
+            )
         i = i.long()
     else:
         v, i = logits.topk(kmax, dim=-1)
