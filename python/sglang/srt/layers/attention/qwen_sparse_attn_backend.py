@@ -439,6 +439,27 @@ class QSAMTPSharedSparseIndices:
         """Frozen selection plus the positions drafted since the capture, up to
         current_position; the rest of the row holds -1, which downstream drops."""
         slot = self.layer_slots[int(layer_id)]
+        if self.indices.is_cuda:
+            from sglang.kernels.ops.attention.qsa_mtp_indices import (
+                is_index_vector,
+                qsa_mtp_lookup,
+            )
+
+            if (
+                is_index_vector(req_pool_indices)
+                and is_index_vector(current_positions)
+                and current_positions.shape == req_pool_indices.shape
+            ):
+                # One launch for the gather / count / scatter below (draft decode
+                # attention waits on it).
+                return qsa_mtp_lookup(
+                    self.indices,
+                    self.captured_len,
+                    req_pool_indices,
+                    current_positions,
+                    slot,
+                    self.tail_width,
+                )
         rows = req_pool_indices.to(torch.long)
         out = self.indices[slot, rows]
         frozen_width = out.shape[1] - self.tail_width
@@ -1706,10 +1727,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         bs = int(forward_batch.batch_size)
         if bs == 0 or forward_batch.req_pool_indices.numel() < bs:
             return
-        request_extend_lens = self._capture_extend_seq_lens(forward_batch)[:bs].long()
-        block_ends = request_extend_lens.cumsum(0) - 1
         spec_info = forward_batch.spec_info
         num_accept_tokens = getattr(spec_info, "num_accept_tokens", None)
+        if self._fused_mtp_capture(
+            topk_indices, forward_batch, metadata, layer_id, bs, num_accept_tokens
+        ):
+            return
+        request_extend_lens = self._capture_extend_seq_lens(forward_batch)[:bs].long()
+        block_ends = request_extend_lens.cumsum(0) - 1
         if num_accept_tokens is not None and num_accept_tokens.numel() >= bs:
             # Only EagleDraftExtendInput carries accept counts;
             # prefill-side EXTEND has no draft window, so its rows end at the seed.
@@ -1733,6 +1758,60 @@ class QwenSparseAttnBackend(AttentionBackend):
             captured_lens,
             layer_id,
         )
+
+    def _fused_mtp_capture(
+        self, topk_indices, forward_batch, metadata, layer_id, bs, num_accept_tokens
+    ) -> bool:
+        """_capture_mtp_sparse_indices_from_extend_lens in one launch; False when the
+        operands do not fit it (the caller then runs the PyTorch expression)."""
+        if not topk_indices.is_cuda:
+            return False
+        from sglang.kernels.ops.attention.qsa_mtp_indices import (
+            is_index_vector,
+            qsa_mtp_capture,
+        )
+
+        state = self._mtp_shared_sparse_indices
+        extend_lens = self._capture_extend_seq_lens(forward_batch)
+        has_accept = num_accept_tokens is not None and num_accept_tokens.numel() >= bs
+        get_rows = getattr(metadata, "get_token_to_batch_idx", None)
+        row_to_seq = None if get_rows is None else get_rows()
+        seqlens = getattr(metadata, "sequence_lengths", None)
+        if not (
+            type(state) is QSAMTPSharedSparseIndices
+            and topk_indices.dim() == 2
+            and topk_indices.dtype in (torch.int32, torch.int64)
+            and topk_indices.stride(1) == 1
+            and topk_indices.shape[1] <= state.indices.shape[2]
+            and all(
+                is_index_vector(t)
+                for t in (
+                    extend_lens,
+                    forward_batch.req_pool_indices,
+                    row_to_seq,
+                    seqlens,
+                )
+            )
+            and (not has_accept or is_index_vector(num_accept_tokens))
+            and extend_lens.numel() >= bs
+            and row_to_seq.numel() >= topk_indices.shape[0]
+        ):
+            return False
+        qsa_mtp_capture(
+            topk_indices,
+            extend_lens,
+            num_accept_tokens if has_accept else None,
+            forward_batch.req_pool_indices,
+            row_to_seq,
+            seqlens,
+            state.indices,
+            state.captured_len,
+            bs,
+            state.layer_slots[int(layer_id)],
+            state.trash_row,
+            int(forward_batch.spec_info.num_front_tokens) if has_accept else 0,
+        )
+        return True
 
     def lookup_mtp_sparse_indices(self, forward_batch, layer_id: int) -> torch.Tensor:
         metadata = self.get_indexer_metadata(layer_id, forward_batch)

@@ -863,6 +863,103 @@ def test_qsa_mtp_draft_decode_rows_keep_valid_entries_first():
     ]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_qsa_mtp_fused_lookup_matches_reference(index_dtype, position_dtype):
+    gen = torch.Generator().manual_seed(0)
+    frozen, tail, slots = 37, 4, 9
+    states = [
+        QSAMTPSharedSparseIndices(
+            layer_ids=[2, 5],
+            num_requests=slots - 1,
+            token_topk=frozen,
+            tail_width=tail,
+            device=device,
+        )
+        for device in ("cpu", "cuda")
+    ]
+    indices = torch.randint(0, 5000, (2, slots, frozen + tail), generator=gen)
+    valid = torch.randint(0, frozen + 1, (2, slots, 1), generator=gen)
+    indices[torch.arange(frozen + tail).expand_as(indices) >= valid] = -1
+    captured = torch.randint(10, 400, (2, slots), generator=gen)
+    for state in states:
+        state.indices.copy_(indices)
+        state.captured_len.copy_(captured)
+    rows = torch.tensor([3, 0, 7, 3, 8], dtype=index_dtype)
+    for layer_id in (2, 5):
+        base = captured[[2, 5].index(layer_id), rows.long()]
+        for shift in (-1, 0, 2, 9):
+            positions = (base + shift).to(position_dtype)
+            ref = states[0].lookup(rows, positions, layer_id)
+            out = states[1].lookup(rows.cuda(), positions.cuda(), layer_id)
+            assert out.dtype == ref.dtype and torch.equal(out.cpu(), ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("with_accept", [True, False])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_qsa_mtp_fused_extend_capture_matches_reference(with_accept, index_dtype):
+    lens = [4, 0, 7, 4, 1]
+    pool = [5, 2, 9, 0, 3]
+    accept = [2, 0, 3, 1, 0]
+    rows = sum(lens)
+    topk = torch.arange(rows * 6, dtype=index_dtype, device="cuda").view(rows, 6) - 5
+    seqlens = torch.tensor([100, 220, 300, 40, 51], dtype=index_dtype, device="cuda")
+    row_map = torch.repeat_interleave(
+        torch.arange(len(lens), device="cuda"), torch.tensor(lens, device="cuda")
+    ).to(index_dtype)
+    metadata = SimpleNamespace(
+        is_cuda_graph=True,
+        sequence_lengths=seqlens,
+        get_token_to_batch_idx=lambda: row_map,
+        get_seqlens_expanded=lambda: seqlens.to(torch.int32).index_select(
+            0, row_map.long()
+        ),
+    )
+    spec_info = SimpleNamespace(
+        extend_seq_lens_tensor=torch.tensor(lens, dtype=index_dtype, device="cuda"),
+        num_accept_tokens=(
+            torch.tensor(accept, dtype=torch.int32, device="cuda")
+            if with_accept
+            else None
+        ),
+        num_front_tokens=1,
+    )
+    forward_batch = SimpleNamespace(
+        batch_size=len(lens),
+        req_pool_indices=torch.tensor(pool, dtype=index_dtype, device="cuda"),
+        spec_info=spec_info,
+        forward_mode=SimpleNamespace(is_draft_extend_v2=lambda: True),
+    )
+    results = []
+    for fused in (True, False):
+        state = QSAMTPSharedSparseIndices(
+            layer_ids=[3, 4], num_requests=15, token_topk=6, tail_width=2, device="cuda"
+        )
+        backend = SimpleNamespace(
+            _mtp_shared_sparse_indices=state,
+            _capture_extend_seq_lens=QwenSparseAttnBackend._capture_extend_seq_lens,
+        )
+        backend._fused_mtp_capture = (
+            MethodType(QwenSparseAttnBackend._fused_mtp_capture, backend)
+            if fused
+            else (lambda *args: False)
+        )
+        QwenSparseAttnBackend._capture_mtp_sparse_indices_from_extend_lens(
+            backend, topk, forward_batch, metadata, 4
+        )
+        results.append(state)
+    keep = torch.arange(16, device="cuda") != results[0].trash_row
+    assert torch.equal(results[0].indices[:, keep], results[1].indices[:, keep])
+    assert torch.equal(
+        results[0].captured_len[:, keep], results[1].captured_len[:, keep]
+    )
+    assert not torch.equal(
+        results[0].indices[1, 5], torch.zeros_like(results[0].indices[1, 5])
+    )
+
+
 def test_qsa_indexer_ignores_dp_attention_token_padding():
     calls = {}
 
