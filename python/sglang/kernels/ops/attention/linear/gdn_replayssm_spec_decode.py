@@ -72,6 +72,33 @@ def _sm_count(device_index: int) -> int:
 
 
 @functools.lru_cache(maxsize=8)
+def _is_sm90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] == 9
+
+
+def _small_batch_verify_tile(
+    q: torch.Tensor, v: torch.Tensor, batch_size, max_cache_len, max_spec_len
+):
+    """(block_v, num_stages) for the verify launch of up to 4 requests on SM90, or None.
+
+    A single-warp program per 64 V columns leaves most of the GPU idle at small batches;
+    narrower column tiles run more programs (H20, 8 key / 16 value heads, ring 16, window 4:
+    1 / 2 / 4 requests 7.25 / 7.26 / 7.37 -> 5.30 / 5.44 / 6.15 us) and write the same
+    bits, since every output column keeps its own dot order. From 8 requests 64 wins."""
+    if not (
+        q.is_cuda
+        and batch_size <= 4
+        and max_cache_len == 16
+        and max_spec_len <= 4
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+        and _is_sm90(q.device.index if q.device.index is not None else 0)
+    ):
+        return None
+    return (16, 3) if batch_size <= 2 else (32, 2)
+
+
+@functools.lru_cache(maxsize=8)
 def _bitwise_checked_arch(device_index: int) -> bool:
     # Checked bit for bit against the stock commit on SM 10.x only; tl.dot lowers per arch.
     return torch.cuda.get_device_capability(device_index)[0] == 10
@@ -1517,6 +1544,10 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
+    elif block_v == 64 and num_stages == 2:
+        tile = _small_batch_verify_tile(q, v, batch_size, max_cache_len, max_spec_len)
+        if tile is not None:
+            block_v, num_stages = tile
 
     if launch_mode in ("both", "flush"):
         # Must precede the flush-output launch: it reads the folded checkpoint.
