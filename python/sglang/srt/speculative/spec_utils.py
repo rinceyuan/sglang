@@ -305,6 +305,21 @@ def _sample_sparse_draft_q(
     request's top_k / top_p), but kept sparse: returns (packed [rows, 128] = 64 probs | 64 draft-vocab ids as
     fp32, q(X), X). Ids < 2^24 are exact in fp32."""
     kmax = min(_DRAFT_Q_KMAX, logits.shape[-1])
+    noise = None
+    if (
+        logits.is_cuda
+        and sampling_seeds is None
+        and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+    ):
+        from sglang.kernels.ops.sampling.sparse_q_sample import can_sparse_q_sample
+
+        temperatures = temperatures.float()
+        if can_sparse_q_sample(logits, kmax, temperatures, top_ks, top_ps):
+            # fast_sample's Exp(1) draws (same shape, same RNG stream position), taken
+            # ahead of the top-k so the fused proposal follows it without a gap.
+            noise = torch.empty(
+                (logits.shape[0], kmax), dtype=torch.float32, device=logits.device
+            ).exponential_(1.0)
     if logits.is_cuda:
         from sglang.kernels.ops.sampling.small_row_topk import (
             can_small_row_topk,
@@ -323,6 +338,19 @@ def _sample_sparse_draft_q(
         i = i.long()
     else:
         v, i = logits.topk(kmax, dim=-1)
+    if noise is not None:
+        from sglang.kernels.ops.sampling.sparse_q_sample import sparse_q_sample
+
+        # One launch for the softmax / top_k / top_p / renorm / sample expression below.
+        return sparse_q_sample(
+            v.float(),
+            i,
+            temperatures,
+            envs.SGLANG_DRAFT_Q_SHARPEN.get(),
+            top_ks,
+            top_ps,
+            noise,
+        )
     probs = torch.softmax(
         v.float()
         / (temperatures.view(-1, 1).float() * envs.SGLANG_DRAFT_Q_SHARPEN.get()),
