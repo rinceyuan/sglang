@@ -314,6 +314,24 @@ class DSATopKBackend(Enum):
         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
 
 
+_ZERO_OFFSETS: Dict[Tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _zero_offsets(lengths: torch.Tensor) -> torch.Tensor:
+    """Read-only int32 zeros shaped like ``lengths``, cached per device and size.
+
+    A fresh ``zeros_like`` is a memset node in a CUDA graph; between the indexer
+    scorer and the PDL-launched top-k it stalls the decode by ~9 us per layer.
+    """
+    key = (lengths.device, lengths.numel())
+    zeros = _ZERO_OFFSETS.get(key)
+    if zeros is None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return torch.zeros_like(lengths)
+        zeros = _ZERO_OFFSETS[key] = torch.zeros_like(lengths)
+    return zeros.view_as(lengths)
+
+
 def topk_unfused_v2(
     logits: torch.Tensor,
     lengths: torch.Tensor,
@@ -327,7 +345,7 @@ def topk_unfused_v2(
         logits,
         lengths,
         topk,
-        torch.zeros_like(lengths),
+        _zero_offsets(lengths),
         None if row_starts is None else row_starts.to(torch.int32),
     )
 
