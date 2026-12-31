@@ -18,9 +18,10 @@ if not (
     pytest.skip("SM120 or SM90 required", allow_module_level=True)
 
 
-# Qwen4 decode shapes: GDN in_proj, out_proj, attention qkv, router, shared expert.
+# Qwen4 decode shapes: GDN in_proj, out_proj, attention qkv, router, shared expert (TP2 down: K = 256).
 @pytest.mark.parametrize(
-    "n,k", [(12352, 2048), (2048, 4096), (9216, 2048), (256, 2048), (2048, 512)]
+    "n,k",
+    [(12352, 2048), (2048, 4096), (9216, 2048), (256, 2048), (2048, 512), (2048, 256)],
 )
 @pytest.mark.parametrize("rows", [1, 4, 8, 9, 16])
 @torch.inference_mode()
@@ -87,7 +88,6 @@ def test_dispatch_is_qwen_one_request_and_not_router(monkeypatch):
     # Off for non-Qwen models.
     monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 0)
     assert not eligible(1)
-
 
 
 @torch.inference_mode()

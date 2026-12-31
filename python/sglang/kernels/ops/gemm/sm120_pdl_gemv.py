@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PDL-launched low-M BF16 GEMV for SM120 and SM90 (M = 1..16, K in {512, 1024, 2048, 4096})."""
+"""PDL-launched low-M BF16 GEMV for SM120 and SM90 (M = 1..16, K in {256, 512, 1024, 2048, 4096})."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 MAX_M = 16
-_SUPPORTED_K = (512, 1024, 2048, 4096)
+_SUPPORTED_K = (256, 512, 1024, 2048, 4096)
 
 
 @cache_once

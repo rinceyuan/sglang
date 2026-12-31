@@ -2369,6 +2369,8 @@ class Envs:
     # SM90: block-FP8 MoE of at most 8 routed tokens (H 2048, I 256) as one persistent wgmma launch
     # (x quant, gate-up, SwiGLU + quant, down) instead of the Triton kernel sequence.
     SGLANG_SM90_SMALL_M_FP8_MOE = EnvBool(True)
+    # Qwen MoE decode: route (softmax top-k) inside that kernel instead of a separate launch.
+    SGLANG_SM90_SMALL_M_FP8_MOE_FUSED_ROUTE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

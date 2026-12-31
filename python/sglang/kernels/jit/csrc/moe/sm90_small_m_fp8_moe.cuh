@@ -28,11 +28,13 @@
 
 #include <sgl_kernel/tensor.h>
 
-#include <sgl_kernel/ptx/async.cuh>
-#include <sgl_kernel/ptx/barrier.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <sgl_kernel/ptx/async.cuh>
+#include <sgl_kernel/ptx/barrier.cuh>
+
+#include "route_warp.cuh"
 #include <cstdint>
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -44,11 +46,11 @@ constexpr int kTok = 8;
 constexpr int kMaxSlots = 64;
 constexpr int kH = 2048;
 constexpr int kI = 256;
-constexpr int kKb = kH / 128;       // K blocks of the gate-up GEMM
-constexpr int kGuItems = kI / 16;   // gate-up items per slot
-constexpr int kDnTiles = kH / 64;   // down items (64 output rows) per slot
-constexpr int kStageBytes = 8192;   // 64 rows x 128 B
-constexpr int kStages = 9;          // per warpgroup ring
+constexpr int kKb = kH / 128;      // K blocks of the gate-up GEMM
+constexpr int kGuItems = kI / 16;  // gate-up items per slot
+constexpr int kDnTiles = kH / 64;  // down items (64 output rows) per slot
+constexpr int kStageBytes = 8192;  // 64 rows x 128 B
+constexpr int kStages = 9;         // per warpgroup ring
 constexpr int kConsumerThreads = 256;
 constexpr int kProducerWarp = 8;
 constexpr int kScaleWarp = 9;
@@ -59,16 +61,19 @@ constexpr int kSyncWords = 2 + kMaxSlots;
 constexpr int kGridCounter = 1 + kMaxSlots;
 
 struct alignas(64) Params {
-  CUtensorMap w1_map;  // w1 bytes as 5D [half][gate | up x E][row][K block][128 B], 128B swizzle
-  CUtensorMap w2_map;  // [E * H, I] e4m3 bytes, box 64 rows x 128 B, 128B swizzle
-  const __nv_bfloat16* x;   // [M, H]
-  const int32_t* ids;       // [M, topk]
-  const float* topk_w;      // [M, topk]
-  const float* s1;          // [E, 2I/128, H/128]
-  const float* s2;          // [E, H/128, I/128]
-  __nv_bfloat16* out;       // [M * topk, H]
-  __nv_bfloat16* act;       // [kMaxSlots * kTok, I] scratch, slot-major, zero rows for absent tokens
-  int* sync;                // [kSyncWords]
+  CUtensorMap w1_map;      // w1 bytes as 5D [half][gate | up x E][row][K block][128 B], 128B swizzle
+  CUtensorMap w2_map;      // [E * H, I] e4m3 bytes, box 64 rows x 128 B, 128B swizzle
+  const __nv_bfloat16* x;  // [M, H]
+  const int32_t* ids;      // [M, topk] (kRoute: written by CTA 0)
+  const float* topk_w;     // [M, topk] (kRoute: written by CTA 0)
+  const void* logits;      // kRoute: router logits [M, E]
+  int64_t logits_stride;
+  bool renormalize;
+  const float* s1;     // [E, 2I/128, H/128]
+  const float* s2;     // [E, H/128, I/128]
+  __nv_bfloat16* out;  // [M * topk, H]
+  __nv_bfloat16* act;  // [kMaxSlots * kTok, I] scratch, slot-major, zero rows for absent tokens
+  int* sync;           // [kSyncWords]
   int64_t x_stride;
   int m;
   int topk;
@@ -77,7 +82,7 @@ struct alignas(64) Params {
 struct Smem {
   alignas(1024) uint8_t stage[2][kStages][kStageBytes];
   alignas(1024) uint8_t xq[kKb / 2][2 * kTok * 128];  // pair p: n-rows 0-7 = K block p, 8-15 = K block p + 8
-  alignas(1024) uint8_t actq[2][2][2][kTok * 128];  // [warpgroup][slot sa | sb][K block]
+  alignas(1024) uint8_t actq[2][2][2][kTok * 128];    // [warpgroup][slot sa | sb][K block]
   float red[2][4][32][kTok];
   alignas(16) float s1s[kMaxSlots * 4 * kKb];
   alignas(16) float s2s[kMaxSlots * kKb * 2];
@@ -116,7 +121,8 @@ __device__ __forceinline__ void wg_wait() {
 template <int kN>
 __device__ __forceinline__ void pin(float (&x)[kN]) {
 #pragma unroll
-  for (int i = 0; i < kN; ++i) asm volatile("" : "+f"(x[i])::"memory");
+  for (int i = 0; i < kN; ++i)
+    asm volatile("" : "+f"(x[i])::"memory");
 }
 
 template <int kAcc>
@@ -137,16 +143,23 @@ __device__ __forceinline__ void wgmma_n16(float (&d)[8], uint64_t a, uint64_t b)
       : "l"(a), "l"(b), "n"(kAcc));
 }
 
-__device__ __forceinline__ void tma_5d(void* dst, const CUtensorMap* map, int c0, int c1, int c2, int c3, int c4, uint64_t* bar) {
+__device__ __forceinline__ void
+tma_5d(void* dst, const CUtensorMap* map, int c0, int c1, int c2, int c3, int c4, uint64_t* bar) {
   asm volatile(
-      "cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5, %6}], [%7];" ::
-          "r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))),
-      "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(c4),
+      "cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5, "
+      "%6}], [%7];" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))),
+      "l"(map),
+      "r"(c0),
+      "r"(c1),
+      "r"(c2),
+      "r"(c3),
+      "r"(c4),
       "r"(static_cast<uint32_t>(__cvta_generic_to_shared(bar)))
       : "memory");
 }
 
-__device__ __forceinline__ void fence_async_smem() {  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+__device__ __forceinline__ void fence_async_smem() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
 // Triton's fp32 `/` (div.full.f32).
@@ -159,7 +172,8 @@ __device__ __forceinline__ float fdiv_full(float a, float b) {
 __device__ __forceinline__ uint32_t quant_e4m3x4(const float* v, float scale) {
   float q[4];
 #pragma unroll
-  for (int i = 0; i < 4; ++i) q[i] = fminf(fmaxf(fdiv_full(v[i], scale), -kFp8Max), kFp8Max);
+  for (int i = 0; i < 4; ++i)
+    q[i] = fminf(fmaxf(fdiv_full(v[i], scale), -kFp8Max), kFp8Max);
   const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(q[0], q[1]), __NV_SATFINITE, __NV_E4M3);
   const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(q[2], q[3]), __NV_SATFINITE, __NV_E4M3);
   return lo | (hi << 16);
@@ -174,7 +188,6 @@ __device__ __forceinline__ void bf16x8_to_float(const uint4& u, float* f) {
     f[2 * i + 1] = v.y;
   }
 }
-
 
 __device__ __forceinline__ int ld_acquire(const int* p) {
   int v;
@@ -191,8 +204,12 @@ __device__ __forceinline__ int sw128(int row, int chunk) {
   return row * 128 + ((chunk ^ (row & 7)) << 4);
 }
 
-template <bool kPDL>
+// kRoute: route the tokens here from the router logits (softmax top-k, the route_warp kernel's
+// code, so the ids and weights are bit-identical to it) instead of reading topk ids / weights.
+template <bool kPDL, int kE, typename TLogit>
 __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_constant__ Params p) {
+  constexpr bool kRoute = !std::is_void_v<TLogit>;
+  constexpr uint32_t kRouteK = 8;  // the host checks topk == kRouteK
   extern __shared__ uint8_t smem_raw[];
   Smem& sm = *reinterpret_cast<Smem*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t{1023});
   const int tid = threadIdx.x;
@@ -227,14 +244,50 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
   }
 
   // ---- routing: slots in first-use order (identical in every CTA)
-  for (int i = tid; i < kMaxSlots * kTok; i += kThreads) sm.pair_of[i] = -1;
+  for (int i = tid; i < kMaxSlots * kTok; i += kThreads)
+    sm.pair_of[i] = -1;
   // A slot is (expert, occurrence within the token): a token routed twice to one expert gets two
   // slots, so every (slot, token) maps to at most one pair.
-  if (tid < kMaxSlots) {
+  if constexpr (kRoute) {
+    // Warp t routes token t; its scratch is ring stage memory no TMA has written yet.
+    namespace rw = moe::route_warp;
+    constexpr uint32_t kPitch = rw::smem_pitch(kE / 32);
+    static_assert(2 * kTok * 32 * kPitch * 4 <= kStages * kStageBytes, "routing scratch");
+    if (tid < kMaxSlots && tid >= pairs) {
+      sm.ids[tid] = -1;
+      sm.rank[tid] = 0;
+      sm.tw[tid] = 0.0f;
+    }
+    if (warp < p.m) {
+      rw::Params rp{};
+      rp.logits = p.logits;
+      rp.logits_stride = p.logits_stride;
+      rp.num_tokens = p.m;
+      rp.scale = 1.0f;
+      rp.renormalize = p.renormalize;
+      float* s_val = reinterpret_cast<float*>(sm.stage[0][0]) + warp * 2 * 32 * kPitch;
+      uint32_t* s_key = reinterpret_cast<uint32_t*>(s_val + 32 * kPitch);
+      const rw::RouteSlot r =
+          rw::route_warp_token<kE, kRouteK, 1, 1, rw::Scoring::SOFTMAX, TLogit, float, false, false>(
+              rp, nullptr, warp, lane, s_val, s_key);
+      if (lane < p.topk) {
+        const int pair = warp * p.topk + lane;
+        sm.ids[pair] = static_cast<int>(r.expert);
+        sm.rank[pair] = 0;  // a token's top-k experts are distinct
+        sm.tw[pair] = r.w;
+        if (blockIdx.x == 0) {
+          const_cast<int32_t*>(p.ids)[pair] = static_cast<int32_t>(r.expert);
+          const_cast<float*>(p.topk_w)[pair] = r.w;
+        }
+      }
+    }
+    fence_async_smem();  // TMA overwrites the scratch later
+  } else if (tid < kMaxSlots) {
     int e = -1, rank = 0;
     if (tid < pairs) {
       e = p.ids[tid];
-      for (int q = tid - tid % p.topk; q < tid; ++q) rank += p.ids[q] == e;
+      for (int q = tid - tid % p.topk; q < tid; ++q)
+        rank += p.ids[q] == e;
     }
     sm.ids[tid] = e;
     sm.rank[tid] = rank;
@@ -259,8 +312,8 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
   const unsigned m0 = sm.leader_mask[0];
   const int n_slots = __popc(m0) + __popc(sm.leader_mask[1]);
   if (leader) {
-    const int slot = tid < 32 ? __popc(m0 & ((1u << tid) - 1u))
-                              : __popc(m0) + __popc(sm.leader_mask[1] & ((1u << (tid - 32)) - 1u));
+    const int slot =
+        tid < 32 ? __popc(m0 & ((1u << tid) - 1u)) : __popc(m0) + __popc(sm.leader_mask[1] & ((1u << (tid - 32)) - 1u));
     sm.slot_of_pair[tid] = slot;
     sm.slot_e[slot] = sm.ids[tid];
   }
@@ -304,10 +357,12 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
         const int e = sm.slot_e[slot];
         for (int kb = 0; kb < 2; ++kb) {
           const int st = next_stage(w);
-          device::ptx::cp_async_bulk_tensor_2d(sm.stage[w][st], &p.w2_map, kb * 128, e * kH + 64 * tile, &sm.full[w][st]);
+          device::ptx::cp_async_bulk_tensor_2d(
+              sm.stage[w][st], &p.w2_map, kb * 128, e * kH + 64 * tile, &sm.full[w][st]);
         }
       }
-    }  } else if (warp == kScaleWarp) {
+    }
+  } else if (warp == kScaleWarp) {
     // ---- every slot's weight scales (a separate warp: the producer lane blocks on the ring)
     constexpr int kS1 = 4 * kKb, kS2 = kKb * 2;
     if (lane == 0) device::ptx::mbar_arrive_expect_tx(&sm.scales, n_slots * (kS1 + kS2) * 4);
@@ -327,7 +382,8 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
     if (blockIdx.x == 0) {
       for (int pr = 0; pr < pairs; ++pr) {
         if (sm.ids[pr] >= 0) continue;
-        for (int c = tid; c < kH; c += kConsumerThreads) p.out[static_cast<int64_t>(pr) * kH + c] = __float2bfloat16(0.0f);
+        for (int c = tid; c < kH; c += kConsumerThreads)
+          p.out[static_cast<int64_t>(pr) * kH + c] = __float2bfloat16(0.0f);
       }
     }
     // Quantize x per (token, 128) group into the swizzled B tiles: warp w owns token w.
@@ -340,9 +396,11 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
         bf16x8_to_float(xraw[i], v);
         float amax = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(v[k]));
+        for (int k = 0; k < 8; ++k)
+          amax = fmaxf(amax, fabsf(v[k]));
 #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        for (int off = 8; off > 0; off >>= 1)
+          amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         const float scale = fdiv_full(fmaxf(amax, kMinAbsMax), kFp8Max);
         const int kb = c / 16;
         const int n = m + kTok * (kb / 8);
@@ -368,7 +426,7 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
       float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       float dd[2][8] = {};
       // Stage s's wgmma chain overlaps the wait for stage s + 1; one chain stays in flight.
-      auto finish = [&](int s, const float(&r)[8]) {
+      auto finish = [&](int s, const float (&r)[8]) {
         __syncwarp();
         if (lane == 0) device::ptx::mbar_arrive(&sm.empty[wg][(q + s) % kStages]);
         const int kp = 4 * wg + s;
@@ -403,7 +461,7 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
       finish(3, dd[1]);
       q += 4;
       const int b = ri & 1;
-      float(*red)[kTok] = sm.red[b][wg * 2 + (hi_k ? 1 : 0)];
+      float (*red)[kTok] = sm.red[b][wg * 2 + (hi_k ? 1 : 0)];
       const int row = (wl & 1) * 16 + g;
       red[row][tok0] = acc[0];
       red[row][tok1] = acc[1];
@@ -436,7 +494,8 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
     if (c0 + wg < c1) {
       const int sa = c0 / kDnTiles, sb = (c1 - 1) / kDnTiles;
       if (lane == 0) {
-        while (ld_acquire(p.sync + kGridCounter) < static_cast<int>(gridDim.x)) __nanosleep(32);
+        while (ld_acquire(p.sync + kGridCounter) < static_cast<int>(gridDim.x))
+          __nanosleep(32);
       }
       __syncwarp();
       // Quantize this warpgroup's copy of slot sa / sb (buffers 0 / 1): warp wl owns tokens 2 wl, 2 wl + 1.
@@ -458,9 +517,11 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
           bf16x8_to_float(raw[ss][r], v);
           float amax = 0.0f;
 #pragma unroll
-          for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(v[k]));
+          for (int k = 0; k < 8; ++k)
+            amax = fmaxf(amax, fabsf(v[k]));
 #pragma unroll
-          for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+          for (int off = 8; off > 0; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
           const float scale = fdiv_full(fmaxf(amax, kMinAbsMax), kFp8Max);
           *reinterpret_cast<uint2*>(sm.actq[wg][ss][lane / 16] + sw128(m, (lane % 16) / 2) + (lane % 2) * 8) =
               make_uint2(quant_e4m3x4(v, scale), quant_e4m3x4(v + 4, scale));
@@ -547,8 +608,10 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
 // x [M, H] bf16 (M <= 8), topk_ids [M, topk] int32, topk_weights [M, topk] fp32, w1 [E, 2I, H] /
 // w2 [E, H, I] e4m3 with fp32 128x128 block scales, out [M * topk, H] bf16, act [>= 64 * 8, I] bf16,
 // sync [kSyncWords] int32 (zeroed once).
-inline void small_m_fp8_moe(
+inline void small_m_fp8_moe_impl(
     tvm::ffi::TensorView x,
+    const tvm::ffi::TensorView* logits,
+    bool renormalize,
     tvm::ffi::TensorView topk_ids,
     tvm::ffi::TensorView topk_weights,
     tvm::ffi::TensorView w1,
@@ -589,27 +652,41 @@ inline void small_m_fp8_moe(
   const int m = static_cast<int>(M.unwrap());
   const int topk = static_cast<int>(T.unwrap());
   const int64_t experts = E.unwrap();
-  RuntimeCheck(H.unwrap() == kH && I.unwrap() == kI && N1.unwrap() == 2 * kI, "small_m_fp8_moe: only H = 2048, I = 256");
+  RuntimeCheck(
+      H.unwrap() == kH && I.unwrap() == kI && N1.unwrap() == 2 * kI, "small_m_fp8_moe: only H = 2048, I = 256");
   RuntimeCheck(G1.unwrap() == 4 && GH.unwrap() == kKb && GI.unwrap() == 2, "small_m_fp8_moe: 128x128 block scales");
   RuntimeCheck(grid >= kMaxSlots, "small_m_fp8_moe: a CTA's down range must span at most two slots");
   RuntimeCheck(m >= 1 && m <= kTok && m * topk <= kMaxSlots, "small_m_fp8_moe: at most 8 tokens and 64 pairs");
   RuntimeCheck(P.unwrap() == m * topk && A.unwrap() >= kMaxSlots * kTok, "small_m_fp8_moe: out/act rows");
   RuntimeCheck(Y.unwrap() >= kSyncWords, "small_m_fp8_moe: sync workspace");
-  RuntimeCheck(SX.unwrap() % 8 == 0 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "small_m_fp8_moe: x alignment");
-  RuntimeCheck(reinterpret_cast<uintptr_t>(act.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0,
-               "small_m_fp8_moe: act/out alignment");
-  RuntimeCheck(reinterpret_cast<uintptr_t>(s1.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(s2.data_ptr()) % 16 == 0,
-               "small_m_fp8_moe: scale alignment");
-  RuntimeCheck(reinterpret_cast<uintptr_t>(w1.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(w2.data_ptr()) % 16 == 0,
-               "small_m_fp8_moe: weight alignment");
+  RuntimeCheck(
+      SX.unwrap() % 8 == 0 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "small_m_fp8_moe: x alignment");
+  RuntimeCheck(
+      reinterpret_cast<uintptr_t>(act.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0,
+      "small_m_fp8_moe: act/out alignment");
+  RuntimeCheck(
+      reinterpret_cast<uintptr_t>(s1.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(s2.data_ptr()) % 16 == 0,
+      "small_m_fp8_moe: scale alignment");
+  RuntimeCheck(
+      reinterpret_cast<uintptr_t>(w1.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(w2.data_ptr()) % 16 == 0,
+      "small_m_fp8_moe: weight alignment");
   Params p{};
   const tma::TensorMapParams sw{.swizzle = CU_TENSOR_MAP_SWIZZLE_128B};
   // w1 bytes as [half 2][gate/up x expert 2E][row 256][K block 8][128 B] (innermost first below).
-  p.w1_map = tma::make_map(w1.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                           {128, 8, static_cast<cuuint64_t>(kI), static_cast<cuuint64_t>(experts * 2), 2},
-                           {128, static_cast<cuuint64_t>(kH), static_cast<cuuint64_t>(kI) * kH, 1024}, {128, 1, 16, 2, 2}, sw);
-  p.w2_map = tma::make_map(w2.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, {static_cast<cuuint64_t>(kI), static_cast<cuuint64_t>(experts * kH)},
-                           {static_cast<cuuint64_t>(kI)}, {128, 64}, sw);
+  p.w1_map = tma::make_map(
+      w1.data_ptr(),
+      CU_TENSOR_MAP_DATA_TYPE_UINT8,
+      {128, 8, static_cast<cuuint64_t>(kI), static_cast<cuuint64_t>(experts * 2), 2},
+      {128, static_cast<cuuint64_t>(kH), static_cast<cuuint64_t>(kI) * kH, 1024},
+      {128, 1, 16, 2, 2},
+      sw);
+  p.w2_map = tma::make_map(
+      w2.data_ptr(),
+      CU_TENSOR_MAP_DATA_TYPE_UINT8,
+      {static_cast<cuuint64_t>(kI), static_cast<cuuint64_t>(experts * kH)},
+      {static_cast<cuuint64_t>(kI)},
+      {128, 64},
+      sw);
   p.x = static_cast<const __nv_bfloat16*>(x.data_ptr());
   p.ids = static_cast<const int32_t*>(topk_ids.data_ptr());
   p.topk_w = static_cast<const float*>(topk_weights.data_ptr());
@@ -624,15 +701,65 @@ inline void small_m_fp8_moe(
   const size_t smem = sizeof(Smem) + 1024;
   const DLDevice dev = device.unwrap();
   const int g = static_cast<int>(grid);
-  if (pdl != 0) {
-    auto kernel = small_m_moe_kernel<true>;
+  auto run = [&](auto kernel) {
     RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    LaunchKernel(g, kThreads, dev, smem).enable_pdl(true)(kernel, p);
+    LaunchKernel(g, kThreads, dev, smem).enable_pdl(pdl != 0)(kernel, p);
+  };
+  if (logits != nullptr) {
+    auto L = SymbolicSize{"logits_stride"};
+    TensorMatcher({M, E}).with_strides({L, 1}).with_dtype<bf16_t>().with_device(device).verify(*logits);
+    RuntimeCheck(experts == 256 && topk == 8, "small_m_fp8_moe: routing needs 256 experts, top 8");
+    RuntimeCheck(
+        L.unwrap() % 8 == 0 && reinterpret_cast<uintptr_t>(logits->data_ptr()) % 16 == 0,
+        "small_m_fp8_moe: logits alignment");
+    p.logits = logits->data_ptr();
+    p.logits_stride = L.unwrap();
+    p.renormalize = renormalize;
+    if (pdl != 0)
+      run(small_m_moe_kernel<true, 256, bf16_t>);
+    else
+      run(small_m_moe_kernel<false, 256, bf16_t>);
+  } else if (pdl != 0) {
+    run(small_m_moe_kernel<true, 0, void>);
   } else {
-    auto kernel = small_m_moe_kernel<false>;
-    RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    LaunchKernel(g, kThreads, dev, smem)(kernel, p);
+    run(small_m_moe_kernel<false, 0, void>);
   }
+}
+
+inline void small_m_fp8_moe(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView topk_ids,
+    tvm::ffi::TensorView topk_weights,
+    tvm::ffi::TensorView w1,
+    tvm::ffi::TensorView s1,
+    tvm::ffi::TensorView w2,
+    tvm::ffi::TensorView s2,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView act,
+    tvm::ffi::TensorView sync,
+    int64_t grid,
+    int64_t pdl) {
+  small_m_fp8_moe_impl(x, nullptr, false, topk_ids, topk_weights, w1, s1, w2, s2, out, act, sync, grid, pdl);
+}
+
+// Routes from logits (softmax top 8 of 256, optionally renormalized) and writes the topk ids /
+// weights it used into 	opk_ids / 	opk_weights.
+inline void small_m_fp8_moe_route(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView topk_ids,
+    tvm::ffi::TensorView topk_weights,
+    tvm::ffi::TensorView w1,
+    tvm::ffi::TensorView s1,
+    tvm::ffi::TensorView w2,
+    tvm::ffi::TensorView s2,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView act,
+    tvm::ffi::TensorView sync,
+    int64_t grid,
+    int64_t pdl,
+    bool renormalize) {
+  small_m_fp8_moe_impl(x, &logits, renormalize, topk_ids, topk_weights, w1, s1, w2, s2, out, act, sync, grid, pdl);
 }
 
 }  // namespace sglang::sm90_small_m_fp8_moe

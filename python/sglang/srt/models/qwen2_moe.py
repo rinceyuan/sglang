@@ -842,9 +842,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if not defer_finalize and self._fused_route_align_static_ok():
             fast = self._fused_route_align(router_logits)
             if fast is not None:
-                topk_output, align = fast
-                with marlin_fast_path.provide_align(align):
-                    return self.experts(hidden_states, topk_output)
+                topk_output, align, route = fast
+                with (
+                    marlin_fast_path.provide_align(align),
+                    marlin_fast_path.provide_route(route),
+                ):
+                    out = self.experts(hidden_states, topk_output)
+                if route is not None:
+                    self._finish_deferred_route(route)
+                return out
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
@@ -933,12 +939,56 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self._fused_route_align_ok = ok
         return ok
 
+    def _small_m_route_static_ok(self, quant_info) -> bool:
+        """Whether the SM90 small-M FP8 MoE kernel can take the routing (SGLANG_SM90_SMALL_M_FP8_MOE)."""
+        ok = getattr(self, "_small_m_route_ok", None)
+        if ok is None:
+            from sglang.kernels.arch import current_arch
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardDispatcher,
+            )
+
+            cfg = self.topk.topk_config
+            w1, w2 = quant_info.w13_weight, quant_info.w2_weight
+            dispatcher = getattr(self.experts, "dispatcher", None)
+            ok = bool(
+                envs.SGLANG_SM90_SMALL_M_FP8_MOE.get()
+                # The dispatcher must hand the placeholders through untouched.
+                and isinstance(dispatcher, StandardDispatcher)
+                and dispatcher.moe_ep_size == 1
+                and not dispatcher.fp4_allgather
+                and envs.SGLANG_SM90_SMALL_M_FP8_MOE_FUSED_ROUTE.get()
+                and current_arch().is_sm(9, 0)
+                and cfg.top_k == 8
+                and self.experts.num_local_experts == 256
+                and quant_info.use_fp8_w8a8
+                and quant_info.block_shape is not None
+                and list(quant_info.block_shape) == [128, 128]
+                and w1.dtype == torch.float8_e4m3fn
+                and tuple(w1.shape) == (256, 512, 2048)
+                and tuple(w2.shape) == (256, 2048, 256)
+            )
+            self._small_m_route_ok = ok
+        return ok
+
+    def _finish_deferred_route(self, route) -> None:
+        from sglang.srt.layers.moe.topk import build_precomputed_topk_output
+
+        if not route.consumed:
+            raise RuntimeError("deferred MoE route was not taken by the experts")
+        # Routed-experts capture and the EPLB recorder read the ids the kernel wrote.
+        build_precomputed_topk_output(
+            route.topk_weights, route.topk_ids, self.topk.topk_config, self.layer_id
+        )
+
     def _fused_route_align(self, router_logits: torch.Tensor):
         """Softmax top-k + moe_align in one launch (SGLANG_MOE_FUSED_ROUTE_ALIGN).
 
-        Returns (topk_output, align) or None to take the ordinary TopK path.
+        Returns (topk_output, align, route) or None to take the ordinary TopK path.
         Weights/ids are bit-identical to the route_warp router TopK runs here,
-        and the align to the moe_align fused_marlin_moe would run on them.
+        and the align to the moe_align fused_marlin_moe would run on them. On the
+        SM90 small-M FP8 kernel the routing is deferred to that kernel instead
+        (``route``; ``align`` is None and the top-k tensors are filled by it).
         """
         from sglang.kernels.ops.moe import moe_route_align_small as route_align
         from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
@@ -972,8 +1022,27 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 triton_moe_block_size_m,
             )
 
+            quant_info = self.experts.quant_method.get_triton_quant_info(self.experts)
+            if (
+                router_logits.dtype == torch.bfloat16
+                and num_logits == 256
+                and router_logits.stride(0) % 8 == 0
+                and self._small_m_route_static_ok(quant_info)
+            ):
+                shape = (num_tokens, cfg.top_k)
+                topk_ids = torch.empty(
+                    shape, dtype=torch.int32, device=router_logits.device
+                )
+                topk_weights = torch.empty(
+                    shape, dtype=torch.float32, device=router_logits.device
+                )
+                route = marlin_fast_path.DeferredRoute(
+                    router_logits, topk_ids, topk_weights, cfg.renormalize
+                )
+                topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits)
+                return topk_output, None, route
             block_size = triton_moe_block_size_m(
-                self.experts.quant_method.get_triton_quant_info(self.experts),
+                quant_info,
                 cfg.top_k,
                 num_tokens,
                 router_logits.dtype,
@@ -1001,7 +1070,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             expert_ids=expert_ids,
             num_tokens_post_padded=num_post,
         )
-        return StandardTopKOutput(topk_weights, topk_ids, router_logits), align
+        return StandardTopKOutput(topk_weights, topk_ids, router_logits), align, None
 
     def _gate_shared_output_out_of_place(
         self,

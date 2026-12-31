@@ -187,9 +187,11 @@ __global__ void __launch_bounds__(KS * 32) pdl_gemv_kernel(
   }
   __syncthreads();
 
-  if (tid < NB * 8 * kTileRows) {
-    int const batch = tid / kTileRows;
-    int const r = tid % kTileRows;
+  // Fewer threads than outputs only at K = 256 (4 warps, 16 rows).
+#pragma unroll
+  for (int i = tid; i < NB * 8 * kTileRows; i += KS * 32) {
+    int const batch = i / kTileRows;
+    int const r = i % kTileRows;
     if (batch < rows && n0 + r < n) {
       float sum = s_part[0][batch][r];
 #pragma unroll
@@ -279,7 +281,9 @@ pdl_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView ou
   bool const use_pdl = pdl != 0;
   bool const alt = (variant & 1) != 0;
   bool const half_early = (variant & 4) != 0;
-  if (k == 512) {
+  if (k == 256) {
+    launch_nb<4, 1>(o, use_pdl, half_early);
+  } else if (k == 512) {
     launch_nb<8, 1>(o, use_pdl, half_early);
   } else if (k == 1024) {
     launch_nb<8, 2>(o, use_pdl, half_early);

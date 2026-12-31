@@ -25,10 +25,10 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     support_tensor_descriptor,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import marlin_fast_path
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -1417,7 +1417,9 @@ def fused_experts_impl(
     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
 
     # SM90, a few routed tokens: one persistent launch for the x quant, gate-up, SwiGLU + quant and
-    # down GEMMs (SGLANG_SM90_SMALL_M_FP8_MOE); the top-k combine below is unchanged.
+    # down GEMMs (SGLANG_SM90_SMALL_M_FP8_MOE); the top-k combine below is unchanged. A deferred
+    # route (Qwen MoE decode) is routed inside the same launch.
+    route = marlin_fast_path.take_route(topk_ids)
     if (
         use_fp8_w8a8
         and block_shape is not None
@@ -1451,7 +1453,15 @@ def fused_experts_impl(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_ids, topk_weights
         ):
             pairs = sm90_small_m_fp8_moe(
-                hidden_states, w1, w2, w1_scale, w2_scale, topk_ids, topk_weights
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                router_logits=None if route is None else route.router_logits,
+                renormalize=route is None or route.renormalize,
             )
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
@@ -1464,6 +1474,8 @@ def fused_experts_impl(
                 out_hidden_states=out_hidden_states,
                 routed_scaling_factor=routed_scaling_factor,
             )
+    if route is not None:
+        route.materialize()
 
     (
         config,

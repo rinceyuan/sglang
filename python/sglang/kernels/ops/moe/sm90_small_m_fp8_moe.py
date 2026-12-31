@@ -27,7 +27,11 @@ def _jit_module() -> Module:
         "sm90_small_m_fp8_moe",
         cuda_files=["moe/sm90_small_m_fp8_moe.cuh"],
         cuda_wrappers=[
-            ("small_m_fp8_moe", "sglang::sm90_small_m_fp8_moe::small_m_fp8_moe")
+            ("small_m_fp8_moe", "sglang::sm90_small_m_fp8_moe::small_m_fp8_moe"),
+            (
+                "small_m_fp8_moe_route",
+                "sglang::sm90_small_m_fp8_moe::small_m_fp8_moe_route",
+            ),
         ],
     )
 
@@ -80,7 +84,10 @@ def use_sm90_small_m_fp8_moe(
         and current_arch().is_sm(9, 0)
         and _num_sms(x.device.index) >= MAX_PAIRS
         # The zeroed sync workspace cannot be created inside a CUDA graph capture.
-        and (x.device.index in _workspaces or not torch.cuda.is_current_stream_capturing())
+        and (
+            x.device.index in _workspaces
+            or not torch.cuda.is_current_stream_capturing()
+        )
     )
 
 
@@ -93,7 +100,9 @@ def _workspace(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         )
         ws = (
             torch.zeros(_SYNC_WORDS, dtype=torch.int32, device=device),
-            torch.empty((MAX_PAIRS * MAX_TOKENS, 256), dtype=torch.bfloat16, device=device),
+            torch.empty(
+                (MAX_PAIRS * MAX_TOKENS, 256), dtype=torch.bfloat16, device=device
+            ),
         )
         _workspaces[key] = ws
     return ws
@@ -111,10 +120,16 @@ def sm90_small_m_fp8_moe(
     out: Optional[torch.Tensor] = None,
     grid: Optional[int] = None,
     pdl: bool = True,
+    router_logits: Optional[torch.Tensor] = None,
+    renormalize: bool = True,
 ) -> torch.Tensor:
     """Per-pair routed expert outputs ``out[t * topk + j] = topk_weights[t, j] * expert(x[t])``
     for ``expert = topk_ids[t, j]`` (zero rows for negative ids), BF16 [M * topk, H]; the
-    caller sums over top-k. Matches the Triton block-FP8 fused MoE numerics."""
+    caller sums over top-k. Matches the Triton block-FP8 fused MoE numerics.
+
+    With `router_logits` (BF16 [M, 256], top 8), the kernel routes itself (softmax top-k,
+    bit-identical to `moe_route_align_small`) and writes the ids / weights it used into
+    `topk_ids` / `topk_weights`."""
     pairs = topk_ids.numel()
     if out is None:
         out = torch.empty((pairs, w2.shape[1]), device=x.device, dtype=torch.bfloat16)
@@ -122,6 +137,24 @@ def sm90_small_m_fp8_moe(
     # The CTAs synchronize through global memory, so all of them must be resident at once.
     grid = grid or _num_sms(x.device.index)
     assert MAX_PAIRS <= grid <= _num_sms(x.device.index), grid
+    if router_logits is not None:
+        _jit_module().small_m_fp8_moe_route(
+            x,
+            router_logits,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            out,
+            act,
+            sync,
+            int(grid),
+            int(pdl),
+            bool(renormalize),
+        )
+        return out
     _jit_module().small_m_fp8_moe(
         x,
         topk_ids,
