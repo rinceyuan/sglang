@@ -14,6 +14,7 @@
 
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -214,6 +215,121 @@ __global__ void __launch_bounds__(KS * 32) pdl_gemv_fp8_kernel(
   }
 }
 
+// ---- Staged persistent variant: one CTA per SM owns up to kMaxStagedTiles 16-row tiles and copies
+// all of their weights into shared memory before the PDL wait, so the weight stream overlaps the
+// producer; each tile is then computed exactly as in pdl_gemv_fp8_kernel (same bits).
+constexpr int kMaxStagedTiles = 5;
+
+__device__ __forceinline__ void cp_async16(void* smem, void const* gmem, int src_bytes) {
+  uint32_t const s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;" ::"r"(s), "l"(gmem), "r"(src_bytes) : "memory");
+}
+
+template <int KS, int KC, int NB, bool PDL>
+__global__ void __launch_bounds__(KS * 32, 1) pdl_gemv_fp8_staged_kernel(
+    bf16 const* __restrict__ x,
+    uint8_t const* __restrict__ w,
+    float const* __restrict__ scale,
+    bf16* __restrict__ out,
+    int64_t x_stride,
+    int64_t out_stride,
+    int rows,
+    int n) {
+  constexpr int K = KS * KC * kSpan;
+  constexpr int KG = K / 128;
+  constexpr int kThreads = KS * 32;
+  extern __shared__ __align__(16) u32x4 s_w[];  // [tile][chunk][lo/hi][thread]
+  __shared__ float s_part[KS][NB * 8][kTileRows + 1];
+
+  int const tid = threadIdx.x;
+  int const lane = tid & 31;
+  int const warp = tid >> 5;
+  int const group = lane >> 2;
+  int const quarter = lane & 3;
+  int const column = warp * (KC * kSpan) + quarter * kVector;
+  int const tiles = n / kTileRows;
+
+  int owned = 0;
+#pragma unroll
+  for (int j = 0; j < kMaxStagedTiles; ++j) {
+    int const tile = blockIdx.x + j * gridDim.x;
+    if (tile < tiles) {
+      int const n0 = tile * kTileRows;
+      uint8_t const* lo_ptr = w + static_cast<int64_t>(n0 + group) * K + column;
+      uint8_t const* hi_ptr = w + static_cast<int64_t>(n0 + group + 8) * K + column;
+#pragma unroll
+      for (int c = 0; c < KC; ++c) {
+        cp_async16(&s_w[((j * KC + c) * 2 + 0) * kThreads + tid], lo_ptr + c * kSpan, 16);
+        cp_async16(&s_w[((j * KC + c) * 2 + 1) * kThreads + tid], hi_ptr + c * kSpan, 16);
+      }
+      owned = j + 1;
+    }
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+  device::PDLTriggerSecondary<PDL>();
+  device::PDLWaitPrimary<PDL>();
+
+  u32x8 xv[NB][KC];
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    int const row = group + 8 * b;
+    bool const ok = row < rows;
+    bf16 const* x_ptr = x + static_cast<int64_t>(ok ? row : 0) * x_stride + column;
+#pragma unroll
+    for (int c = 0; c < KC; ++c) {
+      xv[b][c] = ok ? load_value(x_ptr + c * kSpan) : u32x8{};
+    }
+  }
+  // Each thread reads back only the stages it issued.
+  asm volatile("cp.async.wait_all;" ::: "memory");
+
+  for (int j = 0; j < owned; ++j) {
+    int const n0 = (blockIdx.x + j * gridDim.x) * kTileRows;
+    float const* s_row = scale + static_cast<int64_t>(n0 / 128) * KG;
+    float acc[NB][4];
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.0f;
+    }
+#pragma unroll
+    for (int c = 0; c < KC; ++c) {
+      float const sc = s_row[(warp * (KC * kSpan) + c * kSpan) / 128];
+      u32x8 const lo = widen(s_w[((j * KC + c) * 2 + 0) * kThreads + tid]);
+      u32x8 const hi = widen(s_w[((j * KC + c) * 2 + 1) * kThreads + tid]);
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_step(part, lo, hi, xv[b][c]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          acc[b][i] = fmaf(sc, part[i], acc[b][i]);
+        }
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      int const col = b * 8 + quarter * 2;
+      s_part[warp][col][group] = acc[b][0];
+      s_part[warp][col + 1][group] = acc[b][1];
+      s_part[warp][col][group + 8] = acc[b][2];
+      s_part[warp][col + 1][group + 8] = acc[b][3];
+    }
+    __syncthreads();
+    if (tid < NB * 8 * kTileRows) {
+      int const batch = tid / kTileRows;
+      int const r = tid % kTileRows;
+      if (batch < rows) {
+        float sum = s_part[0][batch][r];
+#pragma unroll
+        for (int s = 1; s < KS; ++s) {
+          sum = __fadd_rn(sum, s_part[s][batch][r]);
+        }
+        out[static_cast<int64_t>(batch) * out_stride + n0 + r] = __float2bfloat16_rn(sum);
+      }
+    }
+    __syncthreads();
+  }
+}
 namespace {
 
 struct Operands {
@@ -245,6 +361,27 @@ inline void launch_early(Operands const& o, bool pdl) {
   }
 }
 
+// The staged kernel's grid: one CTA per SM, or 0 when its tiles do not fit kMaxStagedTiles per CTA.
+inline int staged_grid(Operands const& o) {
+  int const sms = static_cast<int>(host::runtime::get_sm_count(o.device.device_id));
+  int const tiles = o.n / kTileRows;
+  return tiles > kMaxStagedTiles * sms ? 0 : (tiles < sms ? tiles : sms);
+}
+
+template <int KS, int KC, int NB, bool PDL>
+inline void launch_staged(Operands const& o, int grid) {
+  constexpr int smem = kMaxStagedTiles * KC * 2 * KS * 32 * static_cast<int>(sizeof(u32x4));
+  auto const kernel = pdl_gemv_fp8_staged_kernel<KS, KC, NB, PDL>;
+  host::RuntimeDeviceCheck(::cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  host::LaunchKernel(grid, KS * 32, o.device, smem)
+      .enable_pdl(PDL)(kernel, o.x, o.w, o.scale, o.out, o.x_stride, o.out_stride, o.rows, o.n);
+}
+
+template <int KS, int KC, int NB>
+inline void launch_staged_pdl(Operands const& o, bool pdl, int grid) {
+  pdl ? launch_staged<KS, KC, NB, true>(o, grid) : launch_staged<KS, KC, NB, false>(o, grid);
+}
+
 template <int KS, int KC>
 inline void launch_nb(Operands const& o, bool pdl) {
   if (o.rows <= 8) {
@@ -256,7 +393,9 @@ inline void launch_nb(Operands const& o, bool pdl) {
 
 }  // namespace
 
-// variant bit 0 selects fewer warps with more chunks each.
+// variant bit 0 selects fewer warps with more chunks each; bit 1 the staged persistent kernel for
+// K = 2048 (at most kMaxStagedTiles 16-row tiles per SM), which pays off behind a latency-bound
+// producer; other shapes ignore it.
 inline void pdl_gemv_fp8(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView w,
@@ -304,7 +443,10 @@ inline void pdl_gemv_fp8(
   } else if (k == 1024) {
     launch_nb<8, 2>(o, use_pdl);
   } else if (k == 2048) {
-    if (alt) {
+    int const grid = (variant & 2) != 0 ? staged_grid(o) : 0;
+    if (grid > 0) {
+      rows <= 8 ? launch_staged_pdl<16, 2, 1>(o, use_pdl, grid) : launch_staged_pdl<16, 2, 2>(o, use_pdl, grid);
+    } else if (alt) {
       launch_nb<8, 4>(o, use_pdl);
     } else {
       launch_nb<16, 2>(o, use_pdl);

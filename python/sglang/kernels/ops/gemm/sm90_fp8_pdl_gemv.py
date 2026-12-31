@@ -67,7 +67,11 @@ def sm90_fp8_pdl_gemv(
     variant: int = 0,
 ) -> torch.Tensor:
     """x[..., K] @ (weight * block scale)[N, K]^T in BF16 out with FP32 accumulation, into out (an
-    [M, N] view with unit column stride) when given."""
+    [M, N] view with unit column stride) when given.
+
+    ``variant`` bit 0 picks fewer warps with more chunks each; bit 1 (K = 2048) a persistent
+    kernel that copies its whole weight share into shared memory before the PDL wait, for
+    projections behind a latency-bound producer (same results)."""
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     n = weight.shape[0]

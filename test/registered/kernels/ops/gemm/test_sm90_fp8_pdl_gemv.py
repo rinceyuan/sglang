@@ -61,6 +61,28 @@ def test_fp8_gemv_cuda_graph(rows: int):
     assert torch.equal(out, expected)
 
 
+# The staged variant (whole weight share in shared memory before the PDL wait) computes each tile
+# like the tiled kernel; 8192 rows exceed its per-SM tiles and fall back.
+@pytest.mark.parametrize("n", [6144, 4608, 2048, 8192])
+@pytest.mark.parametrize("rows", [1, 4, 9, 16])
+@torch.inference_mode()
+def test_fp8_gemv_staged_matches_tiled(n: int, rows: int):
+    q, scale = _quant(n, 2048, n + rows)
+    x = torch.randn((rows, 2048), dtype=torch.bfloat16, device="cuda")
+    expected = sm90_fp8_pdl_gemv(x, q, scale)
+    out = torch.empty_like(expected)
+    sm90_fp8_pdl_gemv(x, q, scale, out, variant=2)
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sm90_fp8_pdl_gemv(x, q, scale, out, variant=2)
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+
+
 def test_fp8_gemv_rejects_unsupported_operands():
     q, scale = _quant(256, 2048, 1)
     x = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda")

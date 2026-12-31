@@ -1311,7 +1311,9 @@ def _decode_fp8_gemv(
     from sglang.kernels.ops.gemm.sm90_fp8_pdl_gemv import sm90_fp8_pdl_gemv
 
     weight, scale = layer.prefill_fp8_weight
-    return sm90_fp8_pdl_gemv(x, weight, scale, out)
+    # Staged: the weight stream overlaps the producer (the hyper-connection mix before the
+    # in-projections); bit-identical to the tiled kernel.
+    return sm90_fp8_pdl_gemv(x, weight, scale, out, variant=2)
 
 
 def _prefill_fp8_eligible(layer: torch.nn.Module, x: torch.Tensor) -> bool:
