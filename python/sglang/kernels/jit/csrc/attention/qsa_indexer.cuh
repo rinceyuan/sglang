@@ -59,13 +59,50 @@ SGL_DEVICE TOut qsa_storage_cast(T value) {
   }
 }
 
+template <int kPerLane>
+struct QsaRopeCoeffs {
+  float c[kPerLane];
+  float s[kPerLane];
+};
+
+/// \brief Load this lane's rounded cos/sin for `qsa_mrope_apply`. It only reads
+/// the cache, the axis map and the positions, so kernels issue it before their
+/// PDL wait.
+template <typename T, int kHeadDim, bool kIsNeox>
+SGL_DEVICE QsaRopeCoeffs<kHeadDim / device::kWarpThreads> qsa_mrope_load(
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ axis_map,
+    const int64_t* pos,
+    const int32_t rotary_dim) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  const int32_t half = rotary_dim / 2;
+  QsaRopeCoeffs<kPerLane> rc;
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+    rc.c[i] = 0.0f;
+    rc.s[i] = 0.0f;
+    if (d < rotary_dim) {
+      // Pair index: the cos/sin column of element d.
+      const int32_t j = kIsNeox ? (d < half ? d : d - half) : d / 2;
+      const float* row = cos_sin_cache + pos[axis_map[j]] * rotary_dim;
+      rc.c[i] = eager_round<T>(row[j]);
+      rc.s[i] = eager_round<T>(row[half + j]);
+    }
+  }
+  return rc;
+}
+
 /**
  * \brief Apply (M)RoPE to a normed row staged in shared memory.
  *
  * Reproduces the eager `get_cos_sin_with_position` + `apply_rotary_emb` chain:
  * `axis_map[i]` selects which position axis feeds pair index i (plain RoPE
  * uses all-zero maps; Qwen interleaved/sectioned MRoPE maps are built on the
- * host). The cos/sin cache row is [cos(half), sin(half)] of width rotary_dim.
+ * host). The cos/sin cache row is [cos(half), sin(half)] of width rotary_dim;
+ * `qsa_mrope_load` reads this lane's entries into `rc`.
  *
  * \tparam T          Compute/ring element type: bf16_t | fp16_t.
  * \tparam TOut       Destination storage type: T, or fp8_e4m3_t for the fp8 compressed cache.
@@ -73,18 +110,14 @@ SGL_DEVICE TOut qsa_storage_cast(T value) {
  * \tparam kIsNeox    true -> NeoX pairing (d, d+half); false -> GPT-J (2i, 2i+1).
  * \param smem_row    Normed row [kHeadDim], one warp cooperates.
  * \param out_row     Destination row [kHeadDim].
- * \param cos_sin_cache [num_positions, rotary_dim] fp32 cache.
- * \param axis_map    [rotary_dim/2] int32 position-axis selector per pair.
- * \param pos         Resolved per-axis positions for this token (>= 3 entries).
+ * \param rc          This lane's rounded cos/sin from `qsa_mrope_load`.
  * \param rotary_dim  Rotated prefix length; tail dims pass through.
  */
 template <typename T, typename TOut, int kHeadDim, bool kIsNeox>
 SGL_DEVICE void qsa_mrope_apply(
     const T* __restrict__ smem_row,
     TOut* __restrict__ out_row,
-    const float* __restrict__ cos_sin_cache,
-    const int32_t* __restrict__ axis_map,
-    const int64_t* pos,
+    const QsaRopeCoeffs<kHeadDim / device::kWarpThreads>& rc,
     const int32_t rotary_dim) {
   using namespace device;
   constexpr int kPerLane = kHeadDim / kWarpThreads;
@@ -96,33 +129,23 @@ SGL_DEVICE void qsa_mrope_apply(
 #pragma unroll
   for (int i = 0; i < kPerLane; ++i) {
     const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+    const float c = rc.c[i];
+    const float s = rc.s[i];
     T o;
     if constexpr (kIsNeox) {
       if (d < half) {
-        const int32_t p = d + half;
-        const float* row = cos_sin_cache + pos[axis_map[d]] * rotary_dim;
-        const float c = eager_round<T>(row[d]);
-        const float s = eager_round<T>(row[half + d]);
         const float nd = static_cast<float>(smem_row[d]);
-        const float np = static_cast<float>(smem_row[p]);
+        const float np = static_cast<float>(smem_row[d + half]);
         o = DTypeTrait<T>::from(eager_round<T>(nd * c) - eager_round<T>(np * s));
       } else if (d < rotary_dim) {
-        const int32_t p = d - half;
-        const float* row = cos_sin_cache + pos[axis_map[p]] * rotary_dim;
-        const float c = eager_round<T>(row[p]);
-        const float s = eager_round<T>(row[half + p]);
         const float nd = static_cast<float>(smem_row[d]);
-        const float np = static_cast<float>(smem_row[p]);
+        const float np = static_cast<float>(smem_row[d - half]);
         o = DTypeTrait<T>::from(eager_round<T>(nd * c) + eager_round<T>(np * s));
       } else {
         o = smem_row[d];
       }
     } else {
       if (d < rotary_dim) {
-        const int32_t p = d / 2;
-        const float* row = cos_sin_cache + pos[axis_map[p]] * rotary_dim;
-        const float c = eager_round<T>(row[p]);
-        const float s = eager_round<T>(row[half + p]);
         const int32_t q = (d % 2 == 0) ? d + 1 : d - 1;
         const float nd = static_cast<float>(smem_row[d]);
         const float nq = static_cast<float>(smem_row[q]);
@@ -215,7 +238,7 @@ struct QsaIndexQPrepParams {
 /**
  * \brief Per-token fused index-Q prep: gemma norm + MRoPE for every query
  * head, zero-fill of padded heads, raw token-K store and RoPE-position store.
- * One CTA (4 warps) per token; one warp per query head.
+ * One CTA (4 warps) per token and group of 4 query heads; one warp per query head.
  */
 template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
 __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPrepParams __grid_constant__ params) {
@@ -229,6 +252,8 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
   __shared__ T smem_rows[4][kHeadDim];
 
   device::PDLWaitPrimary<kUsePDL>();
+  // Dependents read nothing of ours before their own wait.
+  device::PDLTriggerSecondary<kUsePDL>();
 
   const int64_t qk_row = static_cast<int64_t>(token) * (params.num_q_heads + 1) * kHeadDim;
   const int64_t loc = params.cache_loc[token];
@@ -238,15 +263,21 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
     const int64_t ax = a < params.num_axes ? a : 0;
     pos[a] = params.positions[ax * params.positions_stride + token];
   }
+  // One warp per (token, head): blockIdx.y picks the group of 4 heads.
+  const int32_t h = static_cast<int32_t>(blockIdx.y * 4 + warp);
+  // Issued ahead of the norm so the dependent cos/sin loads overlap it.
+  QsaRopeCoeffs<kPerLane> rc;
+  if (h < params.num_q_heads) {
+    rc = qsa_mrope_load<T, kHeadDim, kIsNeox>(params.cos_sin_cache, params.axis_map, pos, params.rotary_dim);
+  }
 
-  for (int32_t h = static_cast<int32_t>(warp); h < params.q_heads_padded; h += 4) {
+  if (h < params.q_heads_padded) {
     TOut* out_row =
         static_cast<TOut*>(params.q_out) + (static_cast<int64_t>(token) * params.q_heads_padded + h) * kHeadDim;
     if (h < params.num_q_heads) {
       const T* x_row = static_cast<const T*>(params.qk) + qk_row + h * kHeadDim;
       qsa_gemma_norm_row<T, kHeadDim>(x_row, static_cast<const T*>(params.weight), params.eps, smem_rows[warp]);
-      qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
-          smem_rows[warp], out_row, params.cos_sin_cache, params.axis_map, pos, params.rotary_dim);
+      qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(smem_rows[warp], out_row, rc, params.rotary_dim);
     } else {
       out_vec_t zv;
       zv.fill(DTypeTrait<TOut>::from(0.0f));
@@ -256,18 +287,16 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
 
   // Raw token-K and RoPE coordinates are stored for every token, whether or
   // not the token completes a compression group.
-  if (warp == 0) {
+  if (blockIdx.y == 0 && warp == 0) {
     vec_t kv;
     kv.load(
         static_cast<const T*>(params.qk) + qk_row + params.num_q_heads * kHeadDim,
         lane);  // offset is in vector units
     kv.store(static_cast<T*>(params.key_state_buffer) + loc * kHeadDim, lane);
   }
-  if (warp == 1 && lane < 3) {
+  if (blockIdx.y == 0 && warp == 1 && lane < 3) {
     params.rope_position_buffer[loc * 3 + lane] = pos[lane];
   }
-
-  device::PDLTriggerSecondary<kUsePDL>();
 }
 
 struct QsaIndexKCompressParams {
@@ -304,25 +333,67 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
   }
   __shared__ T smem_rows[4][kHeadDim];
 
+  // The norm weight is a parameter: read it before the wait. The group plan
+  // can come from the kernel right before this one, so it is read after.
+  vec_t wv;
+  wv.load(static_cast<const T*>(params.weight), lane);
+
   device::PDLWaitPrimary<kUsePDL>();
 
+  constexpr int32_t kMaxBatchedRatio = 8;
   const int32_t* locs = params.group_locs + group * params.compress_ratio;
+  const bool batched = params.compress_ratio <= kMaxBatchedRatio;
+  int32_t loc_r[kMaxBatchedRatio];
+  if (batched) {
+#pragma unroll
+    for (int32_t r = 0; r < kMaxBatchedRatio; ++r) {
+      loc_r[r] = r < params.compress_ratio ? locs[r] : 0;
+    }
+  }
   const int32_t loc0 = locs[0];
+  const int64_t write_loc = params.write_locs[group];
+  int64_t pos[3];
+#pragma unroll
+  for (int a = 0; a < 3; ++a) {
+    pos[a] = params.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+  }
+  // Issued ahead of the mean and norm so the dependent cos/sin loads overlap them.
+  const auto rc = qsa_mrope_load<T, kHeadDim, kIsNeox>(params.cos_sin_cache, params.axis_map, pos, params.rotary_dim);
 
   // fp32 mean over the group, rounded to the storage dtype exactly like
-  // average_pool_qsa_keys (float().mean(dim=1).to(dtype)).
+  // average_pool_qsa_keys (float().mean(dim=1).to(dtype)). Summed in group
+  // order; up to kMaxBatchedRatio rows are loaded at once.
+  const T* key_state = static_cast<const T*>(params.key_state_buffer);
   float mf[kPerLane];
   {
     float acc[kPerLane];
-    for (int32_t r = 0; r < params.compress_ratio; ++r) {
-      vec_t v;
-      v.load(
-          static_cast<const T*>(params.key_state_buffer) + static_cast<int64_t>(locs[r]) * kHeadDim,
-          lane);  // offset is in vector units
+    if (batched) {
+      vec_t v[kMaxBatchedRatio];
 #pragma unroll
-      for (int i = 0; i < kPerLane; ++i) {
-        const float f = static_cast<float>(v[i]);
-        acc[i] = (r == 0) ? f : acc[i] + f;
+      for (int32_t r = 0; r < kMaxBatchedRatio; ++r) {
+        if (r < params.compress_ratio) {
+          v[r].load(key_state + static_cast<int64_t>(loc_r[r]) * kHeadDim, lane);  // offset is in vector units
+        }
+      }
+#pragma unroll
+      for (int32_t r = 0; r < kMaxBatchedRatio; ++r) {
+        if (r < params.compress_ratio) {
+#pragma unroll
+          for (int i = 0; i < kPerLane; ++i) {
+            const float f = static_cast<float>(v[r][i]);
+            acc[i] = (r == 0) ? f : acc[i] + f;
+          }
+        }
+      }
+    } else {
+      for (int32_t r = 0; r < params.compress_ratio; ++r) {
+        vec_t v;
+        v.load(key_state + static_cast<int64_t>(locs[r]) * kHeadDim, lane);  // offset is in vector units
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+          const float f = static_cast<float>(v[i]);
+          acc[i] = (r == 0) ? f : acc[i] + f;
+        }
       }
     }
     const float inv_ratio = 1.0f / static_cast<float>(params.compress_ratio);
@@ -349,28 +420,20 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
     const float nf = math::rsqrt(ss / kHeadDim + params.eps);
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) {
-      const float wf = static_cast<float>(static_cast<const T*>(params.weight)[lane * kPerLane + i]);
+      const float wf = static_cast<float>(wv[i]);
       smem_rows[warp][lane * kPerLane + i] = DTypeTrait<T>::from(mf[i] * nf * (1.0f + wf));
     }
     __syncwarp();
   }
 
-  int64_t pos[3];
-#pragma unroll
-  for (int a = 0; a < 3; ++a) {
-    pos[a] = params.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
-  }
-
-  TOut* out_row =
-      static_cast<TOut*>(params.compressed_k_buffer) + static_cast<int64_t>(params.write_locs[group]) * kHeadDim;
-  qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
-      smem_rows[warp], out_row, params.cos_sin_cache, params.axis_map, pos, params.rotary_dim);
+  TOut* out_row = static_cast<TOut*>(params.compressed_k_buffer) + write_loc * kHeadDim;
+  qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(smem_rows[warp], out_row, rc, params.rotary_dim);
 
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
 /**
- * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token).
+ * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token and 4 heads).
  *
  * \tparam T         Input/ring element type: bf16_t | fp16_t.
  * \tparam TOut      Output storage type: T, or fp8_e4m3_t (fp8 indexer cache).
@@ -438,7 +501,8 @@ void qsa_index_q_prep(
       .rotary_dim = static_cast<int32_t>(rotary_dim),
       .eps = eps,
   };
-  LaunchKernel(static_cast<uint32_t>(num_tokens), 128, device.unwrap())
+  const dim3 grid(static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(div_ceil(q_heads_padded, int64_t{4})));
+  LaunchKernel(grid, 128, device.unwrap())
       .enable_pdl(kUsePDL)(qsa_index_q_prep_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
 }
 

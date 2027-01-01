@@ -235,6 +235,39 @@ def test_fused_q_prep_fp8_matches_eager_cast():
     assert_fp8_within_one_ulp(q_new, q_ref.to(torch.float8_e4m3fn))
 
 
+def test_fused_q_prep_spreads_padded_heads():
+    """Padded decode heads span several 4-head CTAs: real heads match eager, pads are zero."""
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    torch.manual_seed(12)
+    rotary = _make_rotary([24, 20, 20], True, device, dtype)
+    indexer = _make_indexer(rotary, device, dtype)
+    tokens = 6
+    hidden = torch.randn(tokens, HIDDEN, device=device, dtype=dtype)
+    positions = (
+        torch.arange(700, 700 + tokens, device=device)
+        .unsqueeze(0)
+        .expand(3, -1)
+        .contiguous()
+    )
+    qk, _ = indexer.index_qk_proj(hidden)
+    q_ref = indexer.q_layernorm(qk[:, : NUM_Q_HEADS * HEAD_DIM].reshape(-1, HEAD_DIM))
+    q_ref = indexer.apply_rope(positions, q_ref.reshape(tokens, NUM_Q_HEADS, HEAD_DIM))
+    pool = FakePool(4096, 4096, device, dtype, dtype)
+    cache_loc = torch.arange(1, tokens + 1, device=device)
+    q_new, _, stored = indexer.project_qk(
+        hidden,
+        positions,
+        pool=pool,
+        cache_loc=cache_loc,
+        q_heads_padded=3 * NUM_Q_HEADS,
+    )
+    assert stored
+    assert q_new.shape == (tokens, 3 * NUM_Q_HEADS, HEAD_DIM)
+    assert_bit_comparable(q_new[:, :NUM_Q_HEADS], q_ref)
+    assert not q_new[:, NUM_Q_HEADS:].any()
+
+
 def _selected_score_multisets(logits, block_indices):
     """Sorted logits of the selected blocks per row, so tied blocks compare equal."""
     out = []

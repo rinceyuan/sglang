@@ -2322,11 +2322,38 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
+        # When the indexer really runs it is the longer branch: keep it on the
+        # current stream, where its first kernel overlaps the previous one via
+        # PDL, and move the shorter QKV prep to alt_stream instead.
+        indexer_first = overlap_indexer and not self._reuses_mtp_sparse_indices(
+            forward_batch
+        )
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
+
+        if indexer_first:
+            with torch.cuda.stream(self.alt_stream):
+                q, k, v, gate = self._prepare_qkv_gate(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+                if self.kv_fp4_quant:
+                    k, v = self._fake_quant_kv(k, v)
+            attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
+                hidden_states, positions, forward_batch
+            )
+            current_stream.wait_stream(self.alt_stream)
+            # Allocated on alt_stream, consumed on the current stream.
+            for t in (q, k, v, gate):
+                if t is not None:
+                    t.record_stream(current_stream)
+            return self._attend_and_project(
+                q, k, v, gate, forward_batch, attention_kwargs
+            )
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
@@ -2339,16 +2366,7 @@ class Qwen4ExpAttentionDecoderLayer(
             output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
             return output
         if self.kv_fp4_quant:
-            if _is_npu:
-                from sgl_kernel_npu.operators.quant import (
-                    fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
-                )
-
-                # One launch, with independent E4M3 scales for K and V.
-                k, v = npu_fake_quant_compressed_kv(k, v)
-            else:
-                k = _kv_fp4_round_trip(k, self.head_dim)
-                v = _kv_fp4_round_trip(v, self.head_dim)
+            k, v = self._fake_quant_kv(k, v)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2370,7 +2388,37 @@ class Qwen4ExpAttentionDecoderLayer(
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
                 hidden_states, positions, forward_batch
             )
+        return self._attend_and_project(q, k, v, gate, forward_batch, attention_kwargs)
 
+    def _fake_quant_kv(
+        self, k: torch.Tensor, v: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if _is_npu:
+            from sgl_kernel_npu.operators.quant import (
+                fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
+            )
+
+            # One launch, with independent E4M3 scales for K and V.
+            return npu_fake_quant_compressed_kv(k, v)
+        return (
+            _kv_fp4_round_trip(k, self.head_dim),
+            _kv_fp4_round_trip(v, self.head_dim),
+        )
+
+    def _reuses_mtp_sparse_indices(self, forward_batch: ForwardBatch) -> bool:
+        sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
+        return should_reuse is not None and bool(should_reuse(forward_batch))
+
+    def _attend_and_project(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        gate: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        attention_kwargs: dict,
+    ) -> torch.Tensor:
         if (
             gate is not None
             and "topk_indices" in attention_kwargs
