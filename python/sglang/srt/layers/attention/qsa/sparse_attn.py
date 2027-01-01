@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import functools
 from typing import Optional
 
 import torch
@@ -670,6 +671,17 @@ def _sparse_gqa_decode_combine(
     tl.store(out + row * so_m + head * so_h + offs_d, result)
 
 
+@functools.lru_cache(maxsize=None)
+def _is_sm90_index(index: int) -> bool:
+    return torch.version.hip is None and torch.cuda.get_device_capability(index)[0] == 9
+
+
+def _is_sm90(device: torch.device) -> bool:
+    return device.type == "cuda" and _is_sm90_index(
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+
+
 # Programs one split-K decode launch aims for: enough to spread a few rows'
 # 2K-token selections over every CU without splitting below one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
@@ -703,13 +715,26 @@ def sparse_gqa_decode_splitk_triton(
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
-    block_n = 64
+    units = rows * num_kv_heads
+    if _is_sm90(q.device):
+        # H20 sweep over rows 1-64 (8 q heads, 1 KV head, D=256, 2051 keys):
+        # single small tiles spread over every SM while rows are few, then
+        # up to 8 tiles per program as rows grow; 25-40% below the generic
+        # config at every size.
+        block_n, warps = 32, 8 if units <= 2 else 4
+        default_tiles_per_split = min(max(units // 4, 1), 8)
+    else:
+        block_n, warps, default_tiles_per_split = 64, 4, None
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
-        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        if default_tiles_per_split is None:
+            num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, units)
+        else:
+            num_splits = triton.cdiv(num_tiles, default_tiles_per_split)
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
+    stages = 2 if default_tiles_per_split is not None and tiles_per_split > 1 else 1
     part_out = torch.empty(
         (rows, num_q_heads, num_splits, head_dim),
         dtype=torch.float32,
@@ -748,8 +773,8 @@ def sparse_gqa_decode_splitk_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
+        num_warps=warps,
+        num_stages=stages,
     )
     _sparse_gqa_decode_combine[(rows, num_q_heads)](
         part_out,
