@@ -582,7 +582,8 @@ def _sparse_gqa_decode_split(
         mask=head_mask[:, None],
         other=0.0,
     )
-    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    # Scale the fp32 scores, not a bf16-rounded copy of q (as FA3 does).
+    score_scale = scale * 1.4426950408
     k_base = k + group * sk_h
     v_base = v + group * sv_h
     idx_row = indices + row * si_m
@@ -607,7 +608,9 @@ def _sparse_gqa_decode_split(
             mask=valid[:, None],
             other=0.0,
         ).to(q_values.dtype)
-        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        scores = tl.where(
+            valid[None, :], tl.dot(q_values, keys) * score_scale, -float("inf")
+        )
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         # A split can start with no visible token; keep exp2 away from -inf - -inf.
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)

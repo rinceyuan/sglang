@@ -1,4 +1,4 @@
-"""QSA split-K decode (ROCm and SM8x) vs a torch sparse-GQA reference."""
+"""QSA split-K decode (ROCm, SM8x and SM90) vs a torch sparse-GQA reference."""
 
 import unittest
 
@@ -47,10 +47,10 @@ def _torch_sparse_gqa_decode(
 def _splitk_device() -> bool:
     if not torch.cuda.is_available():
         return False
-    return is_hip() or torch.cuda.get_device_capability()[0] == 8
+    return is_hip() or torch.cuda.get_device_capability()[0] in (8, 9)
 
 
-@unittest.skipUnless(_splitk_device(), "split-K decode runs on ROCm and SM8x")
+@unittest.skipUnless(_splitk_device(), "split-K decode runs on ROCm, SM8x and SM90")
 class TestQsaHipSplitkDecode(CustomTestCase):
     def test_splitk_matches_torch_reference(self):
         torch.manual_seed(7)

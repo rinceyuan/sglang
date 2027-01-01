@@ -179,15 +179,16 @@ def _sm120_fp4_sparse_decode():
 
 
 @lru_cache(maxsize=1)
-def _sm8x_splitk_sparse_decode() -> bool:
-    """SM80/86/89 have no FA3 or trtllm-gen sparse decode: the split-K Triton
-    kernel reads K/V in place, instead of packing them for FA2 varlen."""
-    return (
-        not is_hip()
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] == 8
-        and envs.SGLANG_QSA_SM8X_SPLITK_DECODE.get()
-    )
+def _splitk_sparse_decode() -> bool:
+    """The split-K Triton kernel reads K/V in place. SM80/86/89 have no FA3 or
+    trtllm-gen sparse decode (otherwise K/V are packed for FA2 varlen); on SM90
+    it also beats FA3 paged decode, whose page size 1 gathers one row per key."""
+    if is_hip() or not torch.cuda.is_available():
+        return False
+    major = torch.cuda.get_device_capability()[0]
+    if major == 8:
+        return envs.SGLANG_QSA_SM8X_SPLITK_DECODE.get()
+    return major == 9 and envs.SGLANG_QSA_SM90_SPLITK_DECODE.get()
 
 
 @lru_cache(maxsize=1)
@@ -2981,7 +2982,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             else forward_batch.req_pool_indices
         )
         if is_hip() or (
-            _sm8x_splitk_sparse_decode()
+            _splitk_sparse_decode()
             and kv_scales is None
             and k_buffer.dim() == 3
             and k_buffer.dtype == q.dtype

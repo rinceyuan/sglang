@@ -34,9 +34,15 @@ MAX_CONTEXT = 40000
 
 @pytest.fixture(autouse=True)
 def _fresh_resolver():
+    # SM90 defaults to split-K decode; these tests pin the FA3 path.
+    from sglang.srt.environ import envs
+
     qsa_backend_module._resolve_fa3_sparse_decode.cache_clear()
-    yield
+    qsa_backend_module._splitk_sparse_decode.cache_clear()
+    with envs.SGLANG_QSA_SM90_SPLITK_DECODE.override(False):
+        yield
     qsa_backend_module._resolve_fa3_sparse_decode.cache_clear()
+    qsa_backend_module._splitk_sparse_decode.cache_clear()
 
 
 def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0):
@@ -449,7 +455,7 @@ def test_fp8_kv_packed_graph_replay_matches_eager():
 
 
 def _spy_paths(monkeypatch):
-    calls = {"fa3": 0, "packed": 0}
+    calls = {"fa3": 0, "packed": 0, "splitk": 0}
 
     def spy(name, key):
         original = getattr(qsa_backend_module, name)
@@ -462,6 +468,7 @@ def _spy_paths(monkeypatch):
 
     spy("qwen_sparse_fa3_page_table_triton", "fa3")
     spy("qwen_sparse_kv_extraction_compact_triton", "packed")
+    spy("sparse_gqa_decode_splitk_triton", "splitk")
     return calls
 
 
@@ -470,16 +477,22 @@ def _spy_paths(monkeypatch):
     [
         ("bf16", "fa3"),
         ("fp8_kv", "packed"),
+        ("bf16_splitk", "splitk"),
     ],
 )
 def test_fa3_paged_gate(monkeypatch, case, expected):
+    from sglang.srt.environ import envs
+
     calls = _spy_paths(monkeypatch)
     kv_dtype = torch.float8_e4m3fn if case == "fp8_kv" else torch.bfloat16
     k_pool, v_pool = _pool(seed=14, dtype=kv_dtype)
     req_to_token = _req_to_token(3, seed=15)
     indices, seq_lens, row_req = _decode_rows([500, 3000], 1, seed=16)
     q = torch.randn(2, Q_HEADS, HEAD_DIM, device="cuda").bfloat16()
-    _run(_make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req)
+    with envs.SGLANG_QSA_SM90_SPLITK_DECODE.override(case == "bf16_splitk"):
+        qsa_backend_module._splitk_sparse_decode.cache_clear()
+        _run(_make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req)
+    qsa_backend_module._splitk_sparse_decode.cache_clear()
     assert calls[expected] == 1 and sum(calls.values()) == 1
 
 
