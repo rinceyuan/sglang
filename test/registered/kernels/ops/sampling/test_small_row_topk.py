@@ -43,6 +43,20 @@ def test_matches_total_order(rows, n, k):
     assert torch.equal(ids, ref_i)
 
 
+@pytest.mark.parametrize("n,k", [(2049, 7), (4097, 64), (5000, 20)])
+def test_short_last_chunk(n, k):
+    """A last 2048-column chunk with fewer than k columns (the sorting-network rows)."""
+    from sglang.kernels.ops.sampling.small_row_topk import small_row_topk
+
+    gen = torch.Generator(device="cuda").manual_seed(n + k)
+    x = (torch.randn(2, n, device="cuda", generator=gen) * 4).bfloat16().float()
+    x[1, -1] = 100.0
+    vals, ids = small_row_topk(x, k)
+    ref_v, ref_i = _reference(x, k)
+    assert torch.equal(vals, ref_v)
+    assert torch.equal(ids, ref_i)
+
+
 def test_all_equal_row_and_graph_replay():
     from sglang.kernels.ops.sampling.small_row_topk import small_row_topk
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Exact top-k (k <= 64) of a few long fp32 rows, sorted, in two launches:
+// Exact top-k (k <= 64) of a few long fp32 rows, sorted, in two launches (small_row_topk.py
+// sends up to 4 rows of at most 64 chunks to the sorting networks of small_row_topk_sort.cuh):
 //   1. grid (chunks, rows): each CTA radix-selects the top-k of its 2048 contiguous columns;
 //   2. grid (rows), PDL: one CTA radix-selects the top-k of the chunk candidates and sorts them.
 // A single long row otherwise lands on one or a few CTAs (flashinfer.top_k: ~40 us for 64K
