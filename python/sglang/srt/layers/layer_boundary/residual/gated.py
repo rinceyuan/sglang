@@ -47,6 +47,12 @@ class GatedResidualState:
         ffn_combine: Writes the FFN output back into the streams.
         attn_reads_every_row: Whether attn_mix needs every row of the
             attention's, as a contribution computed for all of them does.
+        attn_sum_read: Optional ``(hidden_states, residual, forward_batch)``
+            that completes the attention output's attention-TP sum itself while
+            writing it back and reading the FFN input, returning what
+            update_and_read_ffn_input returns, or None (before any collective)
+            when it does not take the batch; offered as the FFN read's
+            completing fusion.
     """
 
     expand: Callable
@@ -55,6 +61,7 @@ class GatedResidualState:
     attn_combine: Callable
     ffn_combine: Callable
     attn_reads_every_row: bool = False
+    attn_sum_read: Optional[Callable] = None
     # Produced by a stage's read and consumed by that same stage's write-back.
     normed: Optional[torch.Tensor] = None
     gate_partials: Optional[torch.Tensor] = None
@@ -197,13 +204,33 @@ class _FfnReadout:
     bind = None
 
     is_plain_norm = False
-    completing_fusions = ()
     gathering_reads = ()
     reads_before_dp_gather = False
     reads_after_attn_tp_gather = False
 
     def __init__(self, state: GatedResidualState):
         self.state = state
+        self.completing_fusions = ()
+        if state.attn_sum_read is not None:
+            from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
+            from sglang.srt.layers.layer_boundary.layout import SumGroup
+
+            self.completing_fusions = (
+                ReadoutFusion(
+                    completes=SumGroup.ATTN_TP,
+                    run=self._sum_read,
+                    reads=True,
+                    accepts_update=self._accepts_update,
+                ),
+            )
+
+    def _accepts_update(self, update) -> bool:
+        return isinstance(update, _AttnUpdate) and update.state is self.state
+
+    def _sum_read(self, hidden_states, residual, forward_batch, norm, *, update):
+        if norm is not None:
+            return None
+        return self.state.attn_sum_read(hidden_states, residual, forward_batch)
 
     def init_residual(self, hidden_states):
         return self.state.expand(hidden_states)

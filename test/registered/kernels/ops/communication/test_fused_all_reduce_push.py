@@ -1,7 +1,7 @@
 """Fused push all-reduce (1-shot, and 2-shot for MiniMax M3) against the unfused path: the rank-order fp32 sum
 of the bf16 partials rounded to bf16, then the production unfused ops (fused_add_rmsnorm / rmsnorm / Beam's
 fused_sandwich_residual_rmsnorm) or the documented roundings (finalize FMA chain, gated shared, HC = 4 post mix, MXFP8
-quantization with swizzled ue8m0 scales, Beam's top-k sum). Every rank must match bit for bit.
+quantization with swizzled ue8m0 scales, Beam's top-k sum, the Qwen4 HC boundary). Every rank must match bit for bit.
 
 Run with ``python <this file>``; it relaunches under torchrun on 4 GPUs.
 """
@@ -20,6 +20,7 @@ import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.kernels.ops.communication.all_reduce import Communicator, PushPlane
+from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_sm120
 from sglang.kernels.ops.layernorm.beam_fused import fused_sandwich_residual_rmsnorm
 from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm, rmsnorm
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
@@ -352,6 +353,34 @@ def test_mhc(rows, kind):
         )
         for a, b in zip(fresh, outs):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.parametrize("rows", [1, 3, 4, 8, 16])
+def test_all_reduce_hc_boundary(rows):
+    """Qwen4 gated HC boundary: bit for bit the all-reduce then hc_boundary_sm120's combine, norm, down, up."""
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("the fused HC boundary is enabled on SM90")
+    _, comm = _init()
+    width = 4 * 2048
+    residual = _rand(rows, width, same=True)
+    partial = _rand(rows, 2048, scale=0.5)
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    gate_in = torch.randn(rows, 4, device="cuda", generator=g) * 3
+    norm_w = (torch.randn(width, device="cuda", generator=g) * 0.1).bfloat16()
+    down = (torch.randn(256, width, device="cuda", generator=g) * 0.02).bfloat16()
+    up = (torch.randn(width, 256, device="cuda", generator=g) * 0.02).bfloat16()
+    inject = (torch.randn(4, width, device="cuda", generator=g) * 0.02).bfloat16()
+    outs = fused_all_reduce.push.all_reduce_hc_boundary(
+        comm.obj, partial, residual, gate_in, norm_w, down, up, inject, EPS
+    )
+    refs = hc_boundary_sm120(
+        residual, norm_w, down, up, inject, EPS, combine=(_all_reduce(partial), gate_in)
+    )
+    for out, ref in zip(outs, refs):
+        raw = out.view(torch.uint8)
+        assert torch.equal(raw, ref.view(torch.uint8))
+        for i, other in enumerate(_gather(raw)):
+            assert torch.equal(other, raw), f"rank {i} differs"
 
 
 def test_empty_batch():

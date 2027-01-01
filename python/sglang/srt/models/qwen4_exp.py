@@ -127,6 +127,7 @@ from sglang.srt.models.qwen3_5 import (
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_forward,
     get_memory,
     get_model,
@@ -1887,6 +1888,36 @@ def _build_qwen4_exp_stages(config, layer_id, residual, *, linear_attention=Fals
     return append_stages((attn, None), (ffn, None))
 
 
+def _hc_ar_fusion_enabled(config) -> bool:
+    """Whether this process fuses the attention output's TP all-reduce into the
+    FFN read's SM90 HC boundary (registering the push plane it launches over)."""
+    if not (
+        _is_cuda
+        and envs.SGLANG_QWEN4_HC_AR_FUSION.get()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 9
+        and config.hc_count == 4
+        and config.hidden_size == 2048
+        and config.hc_lowrank == 256
+    ):
+        return False
+    parallel = get_parallel()
+    if (
+        parallel.tp_size <= 1
+        or parallel.attn_tp_size != parallel.tp_size
+        or parallel.attn_dp_size != 1
+        or parallel.attn_cp_size != 1
+        or parallel.moe_ep_size != 1
+    ):
+        return False
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+        register_fused_all_reduce_comm,
+    )
+
+    register_fused_all_reduce_comm()
+    return True
+
+
 def _prepare_decode_moe_comm(mlp):
     # qwen4_decode pulls in CUDA-only communication kernels (tvm_ffi), so
     # only import it where its Blackwell decode path can be enabled.
@@ -1960,18 +1991,23 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        self._owed_attn_sum = None
+        self._gated_state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+            attn_sum_read=(
+                self._attn_sum_read if _hc_ar_fusion_enabled(config) else None
+            ),
+        )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-            ).residual_ops(),
+            self._gated_state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -2017,14 +2053,49 @@ class Qwen4ExpLayerExtensionMixin:
         return self.attn_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _attn_combine(self, hidden_states, residuals):
+        # Owed only through _attn_sum_read, which requires the HC norms.
+        owed, self._owed_attn_sum = self._owed_attn_sum, None
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
             self.attn_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self.mlp_hyper_connection.hc_norm
+                hidden_states,
+                residuals,
+                self.mlp_hyper_connection.hc_norm,
+                owed_sum=owed,
             )
         )
         return hidden_states
+
+    def _attn_sum_read(self, hidden_states, residual, forward_batch):
+        """The FFN read's completing fusion: the attention output's TP sum done
+        by the SM90 HC boundary of the FFN mix (bit-identical to all-reduce,
+        combine, then that boundary); None leaves the boundary's all-reduce."""
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            can_fuse_all_reduce,
+        )
+
+        rows = hidden_states.shape[0]
+        if not (
+            self._hc_norms is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and 1 <= rows <= 8
+            and hidden_states.dim() == 2
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and not get_exec().comm.enable_quant_communications
+            and not get_attn_tp_context().input_scattered
+            and can_fuse_all_reduce(rows, self.hidden_size)
+        ):
+            return None
+        self._owed_attn_sum = get_parallel().tp_size
+        try:
+            return self._gated_state.update_and_read_ffn_input(hidden_states, residual)
+        finally:
+            self._owed_attn_sum = None
 
     def _ffn_mix(self, residual):
         prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None

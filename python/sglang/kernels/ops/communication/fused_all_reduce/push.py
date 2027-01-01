@@ -7,7 +7,7 @@ store are left out). Each takes the communicator and its launch configuration ex
 most 1024 threads.
 
 - MiniMax M3: :func:`all_reduce_residual_norm`, :func:`moe_finalize_all_reduce_residual_norm` (1-shot or 2-shot)
-- Qwen4 decode: :func:`moe_finalize_shared_gate_all_reduce`
+- Qwen4 decode: :func:`moe_finalize_shared_gate_all_reduce`; Qwen4 HC boundary: :func:`all_reduce_hc_boundary`
 - DeepSeek V4: :func:`all_reduce_mhc_post_combine_norm`, :func:`moe_finalize_all_reduce_mhc_post`,
   :func:`moe_finalize_all_reduce_mhc_post_combine_norm`, :func:`moe_finalize_all_reduce_mhc_post_combine_norm_quant`
 - Kimi K3: :func:`all_reduce_norm_prefix`, :func:`moe_finalize_all_reduce_norm`
@@ -175,6 +175,49 @@ def moe_finalize_shared_gate_all_reduce(
         shared_gate,
     )
     return out
+
+
+def all_reduce_hc_boundary(
+    comm: Communicator,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    gate_in: torch.Tensor,
+    norm_weight: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    inject: torch.Tensor,
+    eps: float,
+    x_out: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Qwen4 gated HC boundary (HC = 4, hidden 2048, 1..16 rows) on the all-reduced block output ``partial``:
+    ``hc_boundary_sm120(residual, ..., combine=(allreduce(partial), gate_in))`` bit for bit. Returns
+    ``(mixed [M, 2048], combined streams [M, 8192] (x_out), normed, gate [M, 4] fp32)``; ``x_out`` may alias
+    ``residual``."""
+    rows = partial.shape[0]
+    x_out = torch.empty_like(residual) if x_out is None else x_out
+    normed = torch.empty_like(residual)
+    mixed = partial.new_empty((rows, 2048))
+    t = partial.new_empty((rows, 256))
+    gate = torch.empty((rows, 4), dtype=torch.float32, device=partial.device)
+    _module(
+        "qwen4_hc_boundary", "all_reduce_hc_boundary", comm.world_size, 2048, 4
+    ).run(
+        comm,
+        partial,
+        residual,
+        gate_in,
+        x_out,
+        norm_weight,
+        normed,
+        down,
+        up,
+        inject,
+        t,
+        gate,
+        mixed,
+        float(eps),
+    )
+    return mixed, x_out, normed, gate
 
 
 # DeepSeek V4 (HC = 4)

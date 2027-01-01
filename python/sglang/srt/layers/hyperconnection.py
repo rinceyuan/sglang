@@ -83,6 +83,20 @@ class _PendingCombine(NamedTuple):
     block_output: torch.Tensor
     residual: torch.Tensor
     gate: _SM120Gate
+    # TP world size when block_output is this rank's partial that still owes the
+    # TP all-reduce (fused into the SM90 boundary when it takes the rows).
+    owed_sum: Optional[int] = None
+
+
+def _complete_owed_sum(pending: _PendingCombine) -> _PendingCombine:
+    if pending.owed_sum is None:
+        return pending
+    from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+    return pending._replace(
+        block_output=tensor_model_parallel_all_reduce(pending.block_output),
+        owed_sum=None,
+    )
 
 
 @lru_cache(None)
@@ -469,6 +483,24 @@ class GatedResidual(nn.Module):
             and hyper_input.is_contiguous()
         ):
             return None
+        if pending is not None and pending.owed_sum is not None:
+            if hyper_input.shape[0] <= 8 and self._use_combine:
+                from sglang.srt.layers.communication import ar_fusion
+
+                mixed, combined, normed, gate = ar_fusion.all_reduce_hc_boundary(
+                    pending.owed_sum,
+                    pending.block_output,
+                    source,
+                    pending.gate.dots,
+                    self.hc_norm.weight,
+                    down,
+                    up,
+                    self.block_inject_weight.weight,
+                    self.hc_norm.variance_epsilon,
+                    x_out=hyper_input,
+                )
+                return mixed, (combined, normed, _SM120Gate(gate))
+            pending = _complete_owed_sum(pending)
         mixed, combined, normed, gate = hc_boundary_sm120(
             source,
             self.hc_norm.weight,
@@ -601,7 +633,7 @@ class GatedResidual(nn.Module):
             fused = self._sm120_boundary_mix(hyper_input, prepared_norm)
             if fused is not None:
                 return fused
-            pending = prepared_norm
+            pending = _complete_owed_sum(prepared_norm)
             _apply_sm120_gate(
                 pending.block_output, pending.residual, pending.gate.dots, hyper_input
             )
@@ -772,6 +804,7 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
         next_norm: Optional[GroupedGemmaRMSNorm],
+        owed_sum: Optional[int] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Return the combined residual and the next ``mix``'s ``prepared_norm``.
 
@@ -779,8 +812,20 @@ class GatedResidual(nn.Module):
         ``next_norm`` of the BF16-rounded residual on the decode combine-norm path,
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
+        ``owed_sum`` (the TP world size) marks ``block_output`` as this rank's
+        partial of a TP all-reduce still owed: the next SM90 mix completes it,
+        every other path all-reduces it first.
         """
         hyper_input, _, partials = residuals
+        if owed_sum is not None and not (
+            isinstance(partials, _SM120Gate)
+            and next_norm is not None
+            and block_output.shape[0] > 0
+        ):
+            from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+            block_output = tensor_model_parallel_all_reduce(block_output)
+            owed_sum = None
         if isinstance(partials, (_HcInjectLogits, _HcCombineLogits)):
             return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
@@ -796,7 +841,7 @@ class GatedResidual(nn.Module):
             if next_norm is not None and block_output.shape[0] > 0:
                 # The next stage's mix fills the placeholder before any read of it.
                 return torch.empty_like(hyper_input), _PendingCombine(
-                    block_output, hyper_input, partials
+                    block_output, hyper_input, partials, owed_sum
                 )
             return self.combine(block_output, residuals), None
         if (

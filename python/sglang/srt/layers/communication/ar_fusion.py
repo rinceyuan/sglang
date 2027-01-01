@@ -317,3 +317,31 @@ def all_reduce_sandwich_norm(
     return fused_all_reduce.push.all_reduce_sandwich_norm(
         *args, cluster_size=cluster_size
     )
+
+
+def all_reduce_hc_boundary(
+    world_size: int,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    gate_in: torch.Tensor,
+    norm_weight: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    inject: torch.Tensor,
+    eps: float,
+    x_out: Optional[torch.Tensor] = None,
+):
+    """Qwen4 gated HC boundary on the all-reduced ``partial``
+    (``fused_all_reduce.push.all_reduce_hc_boundary``) over the registered plane."""
+    return fused_all_reduce.push.all_reduce_hc_boundary(
+        _COMMS.get(world_size),
+        partial,
+        residual,
+        gate_in,
+        norm_weight,
+        down,
+        up,
+        inject,
+        eps,
+        x_out=x_out,
+    )

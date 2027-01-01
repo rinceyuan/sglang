@@ -380,11 +380,9 @@ struct BoundaryOperands {
   DLDevice device;
 };
 
-template <bool COMBINE, bool FULL_LOW, bool HIGH>
-inline void launch_boundary_tile(BoundaryOperands const& o) {
-  host::LaunchKernel(o.rows * kStreams, kNormThreads, o.device)
-      .enable_pdl(true)(
-          boundary_norm_tile_kernel<COMBINE>, o.x, o.y, o.gate_in, o.x_out, o.norm_w, o.down, o.up, o.normed, o.eps);
+// The tile path after its norm kernel: down (+ inject dots) and up + mix from `normed`.
+template <bool FULL_LOW, bool HIGH>
+inline void launch_boundary_tile_down_up(BoundaryOperands const& o) {
   int const blocks = kRank / kTileRankRows + (o.inject != nullptr ? 1 : 0);
   host::LaunchKernel(blocks, kDownThreads, o.device)
       .enable_pdl(true)(
@@ -403,6 +401,14 @@ inline void launch_boundary_tile(BoundaryOperands const& o) {
           static_cast<bf16 const*>(o.normed),
           o.out,
           o.rows);
+}
+
+template <bool COMBINE, bool FULL_LOW, bool HIGH>
+inline void launch_boundary_tile(BoundaryOperands const& o) {
+  host::LaunchKernel(o.rows * kStreams, kNormThreads, o.device)
+      .enable_pdl(true)(
+          boundary_norm_tile_kernel<COMBINE>, o.x, o.y, o.gate_in, o.x_out, o.norm_w, o.down, o.up, o.normed, o.eps);
+  launch_boundary_tile_down_up<FULL_LOW, HIGH>(o);
 }
 
 // Rows from which the tile path beats the fused low-M kernels. RTX PRO 6000: from 2

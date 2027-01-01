@@ -435,6 +435,8 @@ class Envs:
     SGLANG_QSA_SM8X_SPLITK_DECODE = EnvBool(True)
     # SM90 QSA sparse decode: split-K Triton over the KV pool instead of FA3 paged decode.
     SGLANG_QSA_SM90_SPLITK_DECODE = EnvBool(True)
+    # Qwen4 on SM90: the attention output's TP all-reduce fused into the FFN read's HC boundary.
+    SGLANG_QWEN4_HC_AR_FUSION = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
