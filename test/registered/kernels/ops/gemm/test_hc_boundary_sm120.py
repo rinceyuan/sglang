@@ -96,6 +96,19 @@ def test_hc_boundary_matches_combine_then_mix(rows: int):
     assert torch.equal(again[0], mixed)
     assert torch.equal(again[3], cur_gate)
 
+    # Row-independent: a request batched with others gets the bits it gets alone.
+    alone = hc_boundary_sm120(
+        residual[:1],
+        cur["norm_w"],
+        cur["down"],
+        cur["up"],
+        cur["inject"],
+        EPS,
+        combine=(block_out[:1], gate[:1]),
+    )
+    for got, want in zip(alone, (mixed, combined, normed, cur_gate)):
+        assert torch.equal(got, want[:1])
+
 
 @pytest.mark.parametrize("rows", [1, 4, 8])
 @torch.inference_mode()

@@ -240,9 +240,13 @@ _b12x_bf16_gemv = None
 # SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
 _sm120_qwen_request_rows = 0
 _hc_qwen_request_rows = 0
-# One request's rows for the PDL GEMV on SM90 Qwen (0 otherwise). It only beats cuBLAS
+# Rows the PDL GEMVs take on SM90 Qwen (0 otherwise). The BF16 one only beats cuBLAS
 # there for small projections, so it is limited to N, K <= _SM90_PDL_GEMV_MAX_DIM.
 _sm90_pdl_gemv_rows = 0
+# On SM90 the PDL GEMVs and the hyper-connection kernels take up to their 16-row tile, so
+# a few requests' verify tokens share them. They are row-invariant (each row rounds as it
+# would alone), so a batched request gets the same results as a single one.
+_SM90_SMALL_M_ROWS = 16
 _SM90_PDL_GEMV_MAX_DIM = 2048
 # SGLANG_PREFILL_FP8_DENSE when unset: on for Qwen models (validated on Qwen4 / H20).
 _prefill_fp8_dense_default = False
@@ -661,7 +665,8 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
 
     # The SM120 hyper-connection mix/boundary kernels also build for SM90 and SM86
     # (their 32-byte accesses split in two; PDL is a no-op on SM86), so there they take
-    # one request's rows too; the other SM120 single-request kernels stay SM120-only.
+    # one request's rows too (SM90: up to 16 rows of requests); the other SM120
+    # single-request kernels stay SM120-only.
     _hc_qwen_request_rows = _sm120_qwen_request_rows
     if (
         not _hc_qwen_request_rows
@@ -671,7 +676,11 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
-        _hc_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
+        _hc_qwen_request_rows = (
+            _SM90_SMALL_M_ROWS
+            if torch.cuda.get_device_capability() == (9, 0)
+            else get_spec().speculative_num_draft_tokens or 1
+        )
 
     _sm90_pdl_gemv_rows = 0
     if (
@@ -681,7 +690,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
-        _sm90_pdl_gemv_rows = get_spec().speculative_num_draft_tokens or 1
+        _sm90_pdl_gemv_rows = _SM90_SMALL_M_ROWS
 
     _prefill_fp8_dense_default = bool(
         not get_exec().deterministic.enable_deterministic_inference
@@ -980,7 +989,7 @@ def sm120_qwen_request_rows() -> int:
 
 
 def hc_qwen_request_rows() -> int:
-    """One request's rows for the SM120/SM86 hyper-connection kernels, else 0."""
+    """Rows the Qwen hyper-connection kernels take (SM120/SM86: one request's), else 0."""
     return _hc_qwen_request_rows
 
 
@@ -1278,7 +1287,7 @@ def _warm_prefill_fp8_deep_gemm(n: int, k: int) -> None:
 def _decode_fp8_gemv_eligible(
     layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None
 ) -> bool:
-    """One request's rows on SM90 with a block-FP8 copy: the W8A16 PDL GEMV on that copy."""
+    """Up to 16 rows on SM90 with a block-FP8 copy: the W8A16 PDL GEMV on that copy."""
     copy = getattr(layer, "prefill_fp8_weight", None)
     # N <= _SM90_PDL_GEMV_MAX_DIM already runs the BF16 PDL GEMV, whose weight reads overlap the
     # previous kernel; the FP8 copy only pays off for the wider projections that run on cuBLAS.
