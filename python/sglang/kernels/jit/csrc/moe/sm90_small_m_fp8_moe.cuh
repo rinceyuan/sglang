@@ -246,6 +246,13 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
   // ---- routing: slots in first-use order (identical in every CTA)
   for (int i = tid; i < kMaxSlots * kTok; i += kThreads)
     sm.pair_of[i] = -1;
+  // kRoute: a token's top-k experts are distinct, so a pair's slot leader is the first pair
+  // routed to its expert.
+  __shared__ int first_of[kRoute ? kE : 1];
+  if constexpr (kRoute) {
+    for (int i = tid; i < kE; i += kThreads)
+      first_of[i] = kMaxSlots;
+  }
   // A slot is (expert, occurrence within the token): a token routed twice to one expert gets two
   // slots, so every (slot, token) maps to at most one pair.
   if constexpr (kRoute) {
@@ -296,7 +303,15 @@ __global__ void __launch_bounds__(kThreads, 1) small_m_moe_kernel(const __grid_c
   __syncthreads();
   bool leader = false;
   int first = tid;
-  if (tid < pairs) {
+  if constexpr (kRoute) {
+    const bool routed = tid < pairs && sm.ids[tid] >= 0;
+    if (routed) atomicMin(&first_of[sm.ids[tid]], tid);
+    __syncthreads();
+    if (routed) {
+      first = first_of[sm.ids[tid]];
+      leader = first == tid;
+    }
+  } else if (tid < pairs) {
     const int e = sm.ids[tid], rank = sm.rank[tid];
 #pragma unroll
     for (int q = kMaxSlots - 1; q >= 0; --q) {

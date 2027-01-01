@@ -148,6 +148,26 @@ def test_in_kernel_routing_matches_route_align(m, renormalize):
     assert torch.equal(out, sm90_small_m_fp8_moe(x, w1, w2, s1, s2, ref_i, ref_w))
 
 
+def test_in_kernel_routing_groups_shared_experts():
+    """Tokens routed to the same experts share slots: in-kernel routing equals the
+    explicit-ids launch bit for bit."""
+    from sglang.kernels.ops.moe.sm90_small_m_fp8_moe import sm90_small_m_fp8_moe
+
+    m = 6
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    (w1, s1), (w2, s2) = _fp8_weight(256, 2 * I, H, gen), _fp8_weight(256, H, I, gen)
+    x = (torch.randn(m, H, device="cuda", generator=gen) * 0.5).bfloat16()
+    row = torch.randn(256, device="cuda", generator=gen) * 2
+    logits = row.expand(m, -1).clone()
+    logits[m // 2 :, :4] += 8.0  # the second half swaps in four other experts
+    logits = logits.bfloat16()
+    ids = torch.empty((m, T), device="cuda", dtype=torch.int32)
+    wts = torch.empty((m, T), device="cuda")
+    out = sm90_small_m_fp8_moe(x, w1, w2, s1, s2, ids, wts, router_logits=logits)
+    assert ids.unique().numel() == T + 4
+    assert torch.equal(out, sm90_small_m_fp8_moe(x, w1, w2, s1, s2, ids, wts))
+
+
 def test_deferred_route_materializes_like_route_align():
     from sglang.kernels.ops.moe.moe_route_align_small import moe_route_align_small
     from sglang.srt.layers.moe import marlin_fast_path
