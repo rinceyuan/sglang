@@ -1198,6 +1198,138 @@ def qwen_sparse_fa3_page_table_triton(
 
 
 @triton.jit
+def _fa3_page_table_from_blocks(
+    req_to_token,
+    req_indices,
+    block_indices,
+    query_positions,
+    expand_lens,
+    seq_lens,
+    page_table,
+    cache_seqlens,
+    width,
+    req_stride,
+    block_stride,
+    table_stride,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    TOKEN_TOPK: tl.constexpr,
+    FINAL_TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # _expand_qsa_block_indices_kernel, then _fa3_page_table on its row.
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    sequence_length = tl.load(expand_lens + row)
+    source_block_cols = cols // COMPRESS_RATIO
+    offsets = cols % COMPRESS_RATIO
+    block_row = block_indices + row.to(tl.int64) * block_stride
+    blocks = tl.load(
+        block_row + source_block_cols,
+        mask=(cols < TOKEN_TOPK) & (source_block_cols < BLOCK_TOPK),
+        other=-1,
+    )
+    expanded = blocks * COMPRESS_RATIO + offsets
+    expanded_valid = (
+        (cols < TOKEN_TOPK)
+        & (blocks >= 0)
+        & (expanded >= 0)
+        & (expanded < sequence_length)
+    )
+    valid_block_count = tl.sum(
+        (
+            (cols < BLOCK_TOPK)
+            & (tl.load(block_row + cols, mask=cols < BLOCK_TOPK, other=-1) >= 0)
+        ).to(tl.int32),
+        axis=0,
+    )
+    valid_token_count = tl.minimum(valid_block_count * COMPRESS_RATIO, TOKEN_TOPK)
+    visible_tokens = tl.load(query_positions + row) + 1
+    tail_start = (visible_tokens // COMPRESS_RATIO) * COMPRESS_RATIO
+    tail_offset = cols - valid_token_count
+    tail = tail_start + tail_offset
+    tail_valid = (
+        (tail_offset >= 0)
+        & (tail_offset < COMPRESS_RATIO - 1)
+        & (tail_offset < visible_tokens - tail_start)
+        & (tail < sequence_length)
+    )
+    positions = tl.where(
+        expanded_valid & (cols < valid_token_count),
+        expanded,
+        tl.where(tail_valid, tail, -1),
+    )
+    positions = tl.where(cols < FINAL_TOPK, positions, -1)
+
+    length = tl.load(seq_lens + row)
+    req = tl.load(req_indices + row).to(tl.int64)
+    valid = (positions >= 0) & (positions < length)
+    valid_i32 = valid.to(tl.int32)
+    count = tl.sum(valid_i32, axis=0)
+    slots = tl.load(
+        req_to_token + req * req_stride + tl.where(valid, positions, 0),
+        mask=valid,
+        other=0,
+    )
+    table_row = page_table + row.to(tl.int64) * table_stride
+    tl.store(table_row + tl.cumsum(valid_i32, axis=0) - 1, slots, mask=valid)
+    tl.store(
+        table_row + cols, tl.zeros_like(slots), mask=(cols >= count) & (cols < width)
+    )
+    tl.store(cache_seqlens + row, count)
+
+
+def qwen_sparse_fa3_page_table_from_blocks_triton(
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    expand_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+) -> None:
+    """``expand_qsa_block_indices`` followed by ``qwen_sparse_fa3_page_table_triton``
+    in one launch, with the same page table and counts.
+
+    ``block_indices`` int32 ``[rows, block_topk]`` are the selected compressed
+    blocks (valid blocks first); ``query_positions`` and ``expand_lens`` are the
+    expansion's per-row query position and sequence length, ``seq_lens`` the
+    page table's per-row length.
+    """
+    rows, block_topk = block_indices.shape
+    final_topk = token_topk + compress_ratio - 1
+    width = page_table.shape[1]
+    assert block_topk == (token_topk + compress_ratio - 1) // compress_ratio
+    assert width >= final_topk and page_table.stride(1) == 1
+    assert block_indices.stride(1) == 1
+    if rows == 0:
+        return
+    _fa3_page_table_from_blocks[(rows,)](
+        req_to_token,
+        req_indices,
+        block_indices,
+        query_positions,
+        expand_lens,
+        seq_lens,
+        page_table,
+        cache_seqlens,
+        width,
+        req_to_token.stride(0),
+        block_indices.stride(0),
+        page_table.stride(0),
+        BLOCK_TOPK=block_topk,
+        COMPRESS_RATIO=compress_ratio,
+        TOKEN_TOPK=token_topk,
+        FINAL_TOPK=final_topk,
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=8,
+    )
+
+
+@triton.jit
 def _gather_fp4_kv_paged(
     k,
     v,

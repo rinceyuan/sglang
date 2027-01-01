@@ -11,7 +11,9 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
+from sglang.srt.layers.attention.qsa.kernel import triton_expand_qsa_block_indices
 from sglang.srt.layers.attention.qsa.sparse_attn import (
+    qwen_sparse_fa3_page_table_from_blocks_triton,
     qwen_sparse_fa3_page_table_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
@@ -51,6 +53,7 @@ def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0):
     backend._fa2_scratch = {}
     backend._fa2_graph_scratch = {}
     backend._fa3_page_tables = {}
+    backend._fa3_scheduler_cache = None
     return backend
 
 
@@ -67,9 +70,9 @@ def _metadata(seq_lens, row_req, is_cuda_graph=False):
     )
 
 
-def _layer():
+def _layer(layer_id=0):
     return SimpleNamespace(
-        layer_id=0,
+        layer_id=layer_id,
         tp_q_head_num=Q_HEADS,
         head_dim=HEAD_DIM,
         scaling=HEAD_DIM**-0.5,
@@ -257,6 +260,144 @@ def test_fa3_paged_graph_replay_matches_eager():
     eager = _run(eager_backend, q, indices, seq_lens, row_req)
     torch.testing.assert_close(captured.view(q.shape), eager, rtol=0, atol=0)
 
+
+def test_fa3_page_table_from_blocks_matches_expand_then_table():
+    """The fused block expansion + page table equals the two launches it replaces."""
+    ratio, token_topk, block_topk = 4, 2048, 512
+    gen = torch.Generator().manual_seed(25)
+    rows, num_reqs = 29, 4
+    req_to_token = _req_to_token(num_reqs, seed=26)
+    positions = torch.randint(0, 30000, (rows,), generator=gen)
+    positions[:4] = torch.tensor([0, 2, 2050, 8191])
+    blocks = torch.full((rows, block_topk), -1, dtype=torch.int32)
+    for row in range(rows):
+        available = (positions[row].item() + 1) // ratio
+        count = min(available, block_topk)
+        blocks[row, :count] = torch.randperm(max(available, 1), generator=gen)[:count]
+    expand_lens = (positions + 1).to(torch.int32)
+    # Page-table lengths may cut into the selection as well.
+    seq_lens = expand_lens - torch.randint(0, 3, (rows,), generator=gen).to(torch.int32)
+    row_req = torch.randint(0, num_reqs, (rows,), generator=gen, dtype=torch.int32)
+    blocks, positions, expand_lens, seq_lens, row_req = (
+        t.cuda() for t in (blocks, positions, expand_lens, seq_lens, row_req)
+    )
+    width = 2112
+    tables = [
+        torch.full((rows, width), -7, dtype=torch.int32, device="cuda")
+        for _ in range(2)
+    ]
+    counts = [
+        torch.full((rows,), -7, dtype=torch.int32, device="cuda") for _ in range(2)
+    ]
+    expanded = triton_expand_qsa_block_indices(
+        blocks, positions, expand_lens, ratio, token_topk
+    )
+    qwen_sparse_fa3_page_table_triton(
+        req_to_token, row_req, expanded, seq_lens, tables[0], counts[0]
+    )
+    qwen_sparse_fa3_page_table_from_blocks_triton(
+        req_to_token,
+        row_req,
+        blocks,
+        positions,
+        expand_lens,
+        seq_lens,
+        tables[1],
+        counts[1],
+        ratio,
+        token_topk,
+    )
+    assert torch.equal(counts[1], counts[0]) and torch.equal(tables[1], tables[0])
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_fa3_scheduler_metadata_matches_per_call_scheduling(rows):
+    """Precomputed FA3 tile scheduling gives the same bits as the per-call one."""
+    from sglang.kernels.ops.attention.flash_attention_v3 import (
+        fa3_scheduler_metadata_fn,
+        flash_attn_with_kvcache,
+    )
+
+    get_scheduler_metadata = fa3_scheduler_metadata_fn()
+    if get_scheduler_metadata is None:
+        pytest.skip("FA3 build has no get_scheduler_metadata")
+    k_pool, v_pool = _pool(seed=27)
+    gen = torch.Generator(device="cuda").manual_seed(28)
+    width = 2112
+    lengths = torch.randint(1, TOPK + 1, (rows,), generator=gen, device="cuda")
+    lengths[0] = TOPK
+    cache_seqlens = lengths.to(torch.int32)
+    page_table = torch.randint(
+        0, POOL_SLOTS, (rows, width), generator=gen, device="cuda", dtype=torch.int32
+    )
+    q = torch.randn(rows, 1, Q_HEADS, HEAD_DIM, generator=gen, device="cuda").bfloat16()
+    kwargs = dict(
+        q=q,
+        k_cache=k_pool.view(-1, 1, KV_HEADS, HEAD_DIM),
+        v_cache=v_pool.view(-1, 1, KV_HEADS, HEAD_DIM),
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        softmax_scale=HEAD_DIM**-0.5,
+        causal=False,
+        num_splits=0,
+    )
+    scheduler_metadata = get_scheduler_metadata(
+        batch_size=rows,
+        max_seqlen_q=1,
+        max_seqlen_k=width,
+        num_heads=Q_HEADS,
+        num_heads_k=KV_HEADS,
+        headdim=HEAD_DIM,
+        cache_seqlens=cache_seqlens,
+        qkv_dtype=torch.bfloat16,
+        page_size=1,
+        causal=False,
+    )
+    expected = flash_attn_with_kvcache(**kwargs)
+    shared = flash_attn_with_kvcache(**kwargs, scheduler_metadata=scheduler_metadata)
+    assert torch.equal(shared, expected)
+
+
+def test_fa3_graph_layers_share_scheduler_metadata():
+    """Later sparse layers of a captured forward reuse the first layer's FA3
+    scheduling; every replay recomputes it from the new lengths."""
+    k_pool, v_pool = _pool(seed=29)
+    req_to_token = _req_to_token(9, seed=30)
+    indices, seq_lens, row_req = _decode_rows([1000] * 2, 4, seed=31)
+    q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, device="cuda").bfloat16()
+    backend = _make_backend(k_pool, v_pool, req_to_token, graph_rows=64)
+    backend.forward_metadata = _metadata(seq_lens, row_req, is_cuda_graph=True)
+    batch = SimpleNamespace(req_pool_indices=None)
+
+    def forward():
+        return [
+            backend._forward_paged_attention(q, _layer(layer_id), batch, indices)
+            for layer_id in (3, 7)
+        ]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = forward()
+    assert backend._fa3_scheduler_cache[1] == 7
+
+    for seed, contexts in ((32, [5000, 2051]), (33, [40, 30000])):
+        new_indices, new_seq_lens, new_row_req = _decode_rows(contexts, 4, seed=seed)
+        indices.copy_(new_indices)
+        seq_lens.copy_(new_seq_lens)
+        row_req.copy_(new_row_req)
+        q.copy_(torch.randn_like(q))
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = _run(
+            _make_backend(k_pool, v_pool, req_to_token), q, indices, seq_lens, row_req
+        )
+        for out in captured:
+            torch.testing.assert_close(out.view(q.shape), eager, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("fa3_packed", [True, False])

@@ -57,6 +57,7 @@ def _load_fa3_kernels():
         return {
             "flash_attn_with_kvcache": ops.flash_attn_with_kvcache,
             "flash_attn_varlen_func": ops.flash_attn_varlen_func,
+            "get_scheduler_metadata": getattr(ops, "get_scheduler_metadata", None),
         }
     except Exception as e:
         # When the kernels from the repo or the cache directory cannot be loaded
@@ -70,6 +71,7 @@ def _load_fa3_kernels():
 
 
 def _load_fa3_kernel_from_sgl_fa3():
+    import sgl_fa3
     from sgl_fa3 import (
         flash_attn_varlen_func,
         flash_attn_with_kvcache,
@@ -78,7 +80,14 @@ def _load_fa3_kernel_from_sgl_fa3():
     return {
         "flash_attn_with_kvcache": flash_attn_with_kvcache,
         "flash_attn_varlen_func": flash_attn_varlen_func,
+        "get_scheduler_metadata": getattr(sgl_fa3, "get_scheduler_metadata", None),
     }
+
+
+def fa3_scheduler_metadata_fn():
+    """The loaded FA3 build's ``get_scheduler_metadata`` (tile scheduling that
+    ``flash_attn_with_kvcache`` otherwise recomputes on every call), or None."""
+    return _load_fa3_kernels().get("get_scheduler_metadata")
 
 
 @cache_once

@@ -42,6 +42,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     precompile_sparse_gqa_paged_prefill,
     qwen_sparse_fa2_cu_seqlens_triton,
+    qwen_sparse_fa3_page_table_from_blocks_triton,
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_fp4_kv_gather_paged_triton,
     qwen_sparse_kv_extraction_compact_triton,
@@ -578,6 +579,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._flydsl_decode_workspace = None
         # FA3 page tables by row width; graphs keep raw pointers to them.
         self._fa3_page_tables: Dict[int, torch.Tensor] = {}
+        self._fa3_scheduler_cache = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1148,6 +1150,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         return msgspec.structs.replace(indexer_metadata, npu_qsa=npu_qsa), npu_attention
 
     def init_forward_metadata(self, forward_batch):
+        self._fa3_scheduler_cache = None
         if self._cp_kv_pending is not None:
             # Left by a forward that failed before its attention: join it
             # before this stream issues further collectives on the CP group.
@@ -1176,6 +1179,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         in_capture: bool = False,
     ):
+        self._fa3_scheduler_cache = None
         if in_capture:
             num_tokens = (
                 forward_batch.input_ids.shape[0]
@@ -2882,8 +2886,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer.scaling,
                 metadata.npu_attention,
             ).flatten(1)
-        topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
+            topk_indices = self._expand_block_indices(topk_indices, metadata)
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:
                 attention = _npu_sparse_attention
@@ -2892,7 +2896,17 @@ class QwenSparseAttnBackend(AttentionBackend):
             output = attention(q, k_buffer, v_buffer, slots, layer.scaling)
             return output.reshape(q.shape[0], -1)
 
-        topk_indices = topk_indices.to(torch.int32).contiguous()
+        # The FA3 branch expands compressed-block indices inside its page-table
+        # kernel; every other branch takes the expanded token indices.
+        selected_indices = topk_indices
+        expanded = []
+
+        def expanded_indices() -> torch.Tensor:
+            if not expanded:
+                indices = self._expand_block_indices(selected_indices, metadata)
+                expanded.append(indices.to(torch.int32).contiguous())
+            return expanded[0]
+
         if (
             _sm120_fp4_sparse_decode()
             # One request's rows (a decode token or its verify tokens); larger
@@ -2922,7 +2936,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 None if kv_scales is None else kv_scales[1],
                 self.req_to_token_pool.req_to_token,
                 row_requests,
-                topk_indices,
+                expanded_indices(),
                 metadata.sequence_lengths,
                 layer.scaling,
                 batch_invariant=is_batch_invariant_mode_enabled(),
@@ -2938,7 +2952,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer,
                 forward_batch,
                 metadata,
-                topk_indices,
+                expanded_indices(),
                 trtllm_decode,
                 kv_scales=kv_scales,
             )
@@ -2958,7 +2972,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer,
                 forward_batch,
                 metadata,
-                topk_indices,
+                expanded_indices(),
             )
 
         row_req_pool_indices = (
@@ -2981,7 +2995,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 v_buffer,
                 self.req_to_token_pool.req_to_token,
                 row_req_pool_indices,
-                topk_indices,
+                expanded_indices(),
                 metadata.sequence_lengths,
                 layer.scaling,
             )
@@ -2992,7 +3006,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             fa3_decode is not None
             and k_buffer.dtype == torch.bfloat16
             and q.dtype == torch.bfloat16
-            and q.shape[0] == topk_indices.shape[0]
+            and q.shape[0] == selected_indices.shape[0]
         ):
             logger.info_once(
                 "QSA sparse decode runs on FA3 paged decode over the KV pool"
@@ -3005,11 +3019,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer,
                 forward_batch,
                 metadata,
-                topk_indices,
+                selected_indices,
             )
 
         logger.info_once("QSA sparse decode runs on the packed K/V fallback")
-        batch, topk = topk_indices.shape
+        batch, topk = expanded_indices().shape
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
             valid_counts = metadata.topk_valid_counts
@@ -3023,7 +3037,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
         qwen_sparse_fa2_cu_seqlens_triton(
             sequence_lens,
-            topk_indices,
+            expanded_indices(),
             valid_counts,
             cu_seqlens_k,
             batch,
@@ -3047,7 +3061,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             v_buffer,
             self.req_to_token_pool.req_to_token,
             row_req_pool_indices,
-            topk_indices,
+            expanded_indices(),
             sequence_lens,
             cu_seqlens_k,
             packed_k,
@@ -3163,7 +3177,13 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Every top-k row is a one-query FA3 sequence whose page table (page
         size 1) lists the pool slots of its valid entries."""
-        rows, topk = topk_indices.shape
+        rows = topk_indices.shape[0]
+        from_blocks = self._uses_block_indices(topk_indices)
+        if from_blocks:
+            topk = self.qsa_profile.budget + self.compress_ratio - 1
+        else:
+            topk_indices = topk_indices.to(torch.int32).contiguous()
+            topk = topk_indices.shape[1]
         if metadata.is_cuda_graph:
             if metadata.topk_valid_counts is None:
                 raise RuntimeError("QSA CUDA graph FA3 metadata is incomplete")
@@ -3171,19 +3191,45 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             cache_seqlens = torch.empty(rows, dtype=torch.int32, device=q.device)
         page_table = self._get_fa3_page_table(rows, topk, q.device)
-        qwen_sparse_fa3_page_table_triton(
-            req_to_token=self.req_to_token_pool.req_to_token,
-            req_indices=(
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
-            indices=topk_indices,
-            seq_lens=metadata.sequence_lengths,
-            page_table=page_table,
-            cache_seqlens=cache_seqlens,
+        req_indices = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
         )
+        if from_blocks:
+            # Block expansion (expand_qsa_block_indices) fused into the page table.
+            indexer = metadata.indexer_metadata
+            qwen_sparse_fa3_page_table_from_blocks_triton(
+                req_to_token=self.req_to_token_pool.req_to_token,
+                req_indices=req_indices,
+                block_indices=topk_indices.to(torch.int32).contiguous(),
+                query_positions=indexer.decode_logical_positions.to(
+                    q.device
+                ).contiguous(),
+                expand_lens=indexer.get_seqlens_int32().to(q.device).contiguous(),
+                seq_lens=metadata.sequence_lengths,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                compress_ratio=self.compress_ratio,
+                token_topk=self.qsa_profile.budget,
+            )
+        else:
+            qwen_sparse_fa3_page_table_triton(
+                req_to_token=self.req_to_token_pool.req_to_token,
+                req_indices=req_indices,
+                indices=topk_indices,
+                seq_lens=metadata.sequence_lengths,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+            )
         num_kv_heads = k_buffer.shape[1]
+        scheduler_metadata = (
+            self._fa3_graph_scheduler_metadata(
+                layer, q, num_kv_heads, page_table, cache_seqlens
+            )
+            if metadata.is_cuda_graph and not is_batch_invariant_mode_enabled()
+            else None
+        )
         output = fa3_decode(
             q=q.reshape(rows, 1, layer.tp_q_head_num, layer.head_dim),
             k_cache=k_buffer.view(-1, 1, num_kv_heads, k_buffer.shape[2]),
@@ -3192,10 +3238,57 @@ class QwenSparseAttnBackend(AttentionBackend):
             cache_seqlens=cache_seqlens,
             softmax_scale=layer.scaling,
             causal=False,
+            scheduler_metadata=scheduler_metadata,
             # The split heuristic follows the batch size; one split keeps rows batch-invariant.
             num_splits=1 if is_batch_invariant_mode_enabled() else 0,
         )
         return output.reshape(q.shape[0], -1)
+
+    def _fa3_graph_scheduler_metadata(
+        self, layer, q, num_kv_heads, page_table, cache_seqlens
+    ) -> torch.Tensor | None:
+        """FA3 tile scheduling shared by the sparse layers of one graph forward.
+
+        In graph mode every layer writes its per-row valid counts into the same
+        cache_seqlens buffer, and the counts do not depend on the layer: a row
+        keeps min(its compressed blocks, block_topk) blocks plus its uncompressed
+        tail. The first sparse layer of a forward (the layer id stops
+        increasing at a new forward, warmup and capture runs included) computes
+        the metadata after its page table; later layers reuse it.
+        """
+        from sglang.kernels.ops.attention.flash_attention_v3 import (
+            fa3_scheduler_metadata_fn,
+        )
+
+        get_scheduler_metadata = fa3_scheduler_metadata_fn()
+        if get_scheduler_metadata is None:
+            return None
+        key = (
+            cache_seqlens.data_ptr(),
+            page_table.shape,
+            layer.tp_q_head_num,
+            num_kv_heads,
+            layer.head_dim,
+            q.dtype,
+        )
+        cached = self._fa3_scheduler_cache
+        if cached is not None and cached[0] == key and layer.layer_id > cached[1]:
+            self._fa3_scheduler_cache = (key, layer.layer_id, cached[2])
+            return cached[2]
+        scheduler_metadata = get_scheduler_metadata(
+            batch_size=page_table.shape[0],
+            max_seqlen_q=1,
+            max_seqlen_k=page_table.shape[1],
+            num_heads=layer.tp_q_head_num,
+            num_heads_k=num_kv_heads,
+            headdim=layer.head_dim,
+            cache_seqlens=cache_seqlens,
+            qkv_dtype=q.dtype,
+            page_size=1,
+            causal=False,
+        )
+        self._fa3_scheduler_cache = (key, layer.layer_id, scheduler_metadata)
+        return scheduler_metadata
 
 
 class QwenSparseMultiStepDraftBackend:
