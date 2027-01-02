@@ -871,6 +871,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 device=topk_index.device,
             )
             draft_tokens_topk1[:, :1].copy_(topk_index)
+        # Any other topk=1 chain: the tree selection is the identity (the sampled token is the next
+        # input id, the hidden state passes through) and its scores / parents are never read, so
+        # keep just the token list instead of launching the selection per step.
+        topk1_plain_select = topk1_chain_fits and draft_tokens_topk1 is None
 
         # A megakernel's top-1 fold, on a greedy chain without logprobs.
         captured_fold = fold = forward_batch.draft_step_fold
@@ -902,6 +906,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             for i in range(self.speculative_num_steps):
                 if draft_tokens_topk1 is not None:
                     input_ids = topk_index.flatten()
+                elif topk1_plain_select:
+                    input_ids = topk_index.flatten()
+                    token_list.append(topk_index)
                 else:
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
                         i, topk_p, topk_index, hidden_states, scores, self.topk
@@ -957,7 +964,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         forward_batch.sampling_info.top_ks,
                         top_ps=forward_batch.sampling_info.top_ps,
                         sampling_seeds=forward_batch.sampling_info.sampling_seeds,
-                        positions=forward_batch.positions + 1,
+                        # Only seeded draws read the positions.
+                        positions=(
+                            forward_batch.positions + 1
+                            if forward_batch.sampling_info.sampling_seeds is not None
+                            else None
+                        ),
                         draft_step=i + 1,
                         fused=self.use_fused_draft_sample,
                     )

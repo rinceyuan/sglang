@@ -86,6 +86,28 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
                 self.assertEqual(fast_index.tolist(), ref_index.long().tolist())
                 self.assertEqual(fast_tokens.tolist(), ref_tokens.tolist())
 
+    def test_plain_chain_selection_is_identity(self):
+        # draft_forward's hot-vocab / draft-probs topk=1 chain feeds the sampled token
+        # straight back and keeps the hidden state, skipping select_top_k_tokens.
+        from sglang.srt.speculative.spec_utils import select_top_k_tokens
+
+        torch.manual_seed(0)
+        bs = 3
+        hidden = torch.randn(bs, 16, device=DEVICE)
+        topk_p = torch.rand(bs, 1, device=DEVICE)
+        topk_index = torch.randint(0, 1000, (bs, 1), device=DEVICE)
+        scores = None
+        for i in range(4):
+            with self.subTest(step=i):
+                ids, out_hidden, scores, tree_info = select_top_k_tokens(
+                    i, topk_p, topk_index, hidden, scores, 1
+                )
+                self.assertEqual(ids.tolist(), topk_index.flatten().tolist())
+                self.assertEqual(tree_info[1].tolist(), topk_index.tolist())
+                self.assertTrue(torch.equal(out_hidden, hidden))
+            topk_p = torch.rand(bs, 1, device=DEVICE)
+            topk_index = torch.randint(0, 1000, (bs, 1), device=DEVICE)
+
     def test_idle_verify_input_keeps_required_layout_tensors(self):
         verify_input = EagleVerifyInput.create_idle_input(
             topk=1,
