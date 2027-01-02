@@ -67,6 +67,8 @@ from sglang.srt.layers.layer_boundary import (
     declare_ffn,
     get_attn_tp_context,
 )
+from sglang.srt.layers.layer_boundary.ops import sum_output
+from sglang.srt.layers.layer_boundary.output import SumImplementation
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -75,6 +77,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_num_fused_shared_experts,
+    post_experts_sum_is_one_all_reduce,
 )
 from sglang.srt.layers.ple_host_table import (
     PLE_FILE_PREFETCH_MIN_ROWS,
@@ -1845,17 +1848,26 @@ def _linear_attn_options():
     )
 
 
-def _qwen4_exp_stage_facts(config, layer_id, *, residual=None, linear_attention=False):
+def _qwen4_exp_stage_facts(
+    config, layer_id, *, residual=None, linear_attention=False, ffn_sum=None
+):
     """The attention and FFN stages a gated hyper-connection layer of either
     kind declares: the model's shared declaration function (see make_layers),
     which the layer declares itself with. ``residual`` is the layer's own
     reads and updates of the streams; without it, the stages declare what
     those do. A PLE layer's attention read needs every row, for the PLE
     embedding is computed for all of them. ``linear_attention`` for a GDN
-    layer."""
+    layer. ``ffn_sum`` is the layer's FFN output sum when the SM90 HC
+    all-reduce fusion is on (see _hc_ar_fusion_enabled)."""
     if residual is None:
         residual = GatedResidualState.facts(
             attn_reads_every_row=_has_ple(layer_id, config)
+        )
+        # What the layer's own FFN sum declares.
+        ffn_sum = (
+            SumImplementation(None)
+            if _qwen3_5_is_moe(config) and _hc_ar_fusion_enabled(config)
+            else None
         )
     sparse = _qwen3_5_is_moe(config)
     return (
@@ -1869,11 +1881,14 @@ def _qwen4_exp_stage_facts(config, layer_id, *, residual=None, linear_attention=
             next_layer_sparse=sparse,
             read=residual.ffn_readout,
             update=residual.ffn_update,
+            sum_impl=ffn_sum,
         ),
     )
 
 
-def _build_qwen4_exp_stages(config, layer_id, residual, *, linear_attention=False):
+def _build_qwen4_exp_stages(
+    config, layer_id, residual, *, linear_attention=False, ffn_sum=None
+):
     """The attention and FFN stage boundaries of one gated hyper-connection
     layer, declared by _qwen4_exp_stage_facts with the layer's own reads and
     updates (``residual``).
@@ -1883,7 +1898,11 @@ def _build_qwen4_exp_stages(config, layer_id, residual, *, linear_attention=Fals
     add-and-norm candidate.
     """
     attn, ffn = _qwen4_exp_stage_facts(
-        config, layer_id, residual=residual, linear_attention=linear_attention
+        config,
+        layer_id,
+        residual=residual,
+        linear_attention=linear_attention,
+        ffn_sum=ffn_sum,
     )
     return append_stages((attn, None), (ffn, None))
 
@@ -1992,6 +2011,8 @@ class Qwen4ExpLayerExtensionMixin:
             use_combine=True,
         )
         self._owed_attn_sum = None
+        self._owed_ffn_sum = None
+        hc_ar_fusion = _hc_ar_fusion_enabled(config)
         self._gated_state = GatedResidualState(
             expand=self._widen_streams,
             attn_mix=self._attn_mix,
@@ -2000,15 +2021,18 @@ class Qwen4ExpLayerExtensionMixin:
             ffn_combine=self._ffn_combine,
             # The PLE embedding is computed for every row.
             attn_reads_every_row=_has_ple(layer_id, config),
-            attn_sum_read=(
-                self._attn_sum_read if _hc_ar_fusion_enabled(config) else None
-            ),
+            attn_sum_read=self._attn_sum_read if hc_ar_fusion else None,
         )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
             self._gated_state.residual_ops(),
             linear_attention=linear_attention,
+            ffn_sum=(
+                SumImplementation(self._ffn_sum)
+                if hc_ar_fusion and _qwen3_5_is_moe(config)
+                else None
+            ),
         )
 
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
@@ -2067,19 +2091,17 @@ class Qwen4ExpLayerExtensionMixin:
         )
         return hidden_states
 
-    def _attn_sum_read(self, hidden_states, residual, forward_batch):
-        """The FFN read's completing fusion: the attention output's TP sum done
-        by the SM90 HC boundary of the FFN mix (bit-identical to all-reduce,
-        combine, then that boundary); None leaves the boundary's all-reduce."""
+    def _hc_ar_fusable(self, hidden_states) -> bool:
+        """Whether the SM90 HC boundary after this output can complete its TP
+        all-reduce: the layer runs with the HC norms and the rows fit the kernel."""
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
             can_fuse_all_reduce,
         )
 
-        rows = hidden_states.shape[0]
-        if not (
+        rows = hidden_states.shape[0] if isinstance(hidden_states, torch.Tensor) else 0
+        return (
             self._hc_norms is not None
-            and isinstance(hidden_states, torch.Tensor)
             and 1 <= rows <= 8
             and hidden_states.dim() == 2
             and hidden_states.dtype == torch.bfloat16
@@ -2089,7 +2111,13 @@ class Qwen4ExpLayerExtensionMixin:
             and not get_exec().comm.enable_quant_communications
             and not get_attn_tp_context().input_scattered
             and can_fuse_all_reduce(rows, self.hidden_size)
-        ):
+        )
+
+    def _attn_sum_read(self, hidden_states, residual, forward_batch):
+        """The FFN read's completing fusion: the attention output's TP sum done
+        by the SM90 HC boundary of the FFN mix (bit-identical to all-reduce,
+        combine, then that boundary); None leaves the boundary's all-reduce."""
+        if not self._hc_ar_fusable(hidden_states):
             return None
         self._owed_attn_sum = get_parallel().tp_size
         try:
@@ -2097,16 +2125,34 @@ class Qwen4ExpLayerExtensionMixin:
         finally:
             self._owed_attn_sum = None
 
+    def _ffn_sum(self, hidden_states, forward_batch):
+        """The FFN stage's output sum: left owed to the next HC mix, whose SM90
+        boundary completes it with the combine (bit-identical to all-reduce,
+        combine, then that boundary; every other path all-reduces first), when
+        the sum is one all-reduce and that mix follows; else the MoE output sum."""
+        if (
+            self._hc_ar_fusable(hidden_states)
+            and self._hc_norms.next_norm is not None
+            and post_experts_sum_is_one_all_reduce()
+        ):
+            self._owed_ffn_sum = get_parallel().tp_size
+            return hidden_states
+        return sum_output(
+            hidden_states, SumGroup.MOE_OUTPUT, forward_batch, may_quantize=False
+        )
+
     def _ffn_mix(self, residual):
         prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None
         return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _ffn_combine(self, hidden_states, residuals):
+        # Owed only through _ffn_sum, which requires the HC norms.
+        owed, self._owed_ffn_sum = self._owed_ffn_sum, None
         if self._hc_norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.output = (
             self.mlp_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self._hc_norms.next_norm
+                hidden_states, residuals, self._hc_norms.next_norm, owed_sum=owed
             )
         )
         return hidden_states
